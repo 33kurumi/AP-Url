@@ -1,0 +1,5 @@
+# 图形界面依赖（命令行不需要）。
+# 这套和 ok-ww / ok-nte / BAAH 用的是同一套：PySide6 + QFluentWidgets + 无边框窗口。
+PySide6>=6.6
+PySide6-Fluent-Widgets>=1.7
+PySideSix-Frameless-Window>=0.7

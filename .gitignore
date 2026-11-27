@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# 运行时产物（含个人数据，绝不入库）
+data/records.json
+data/records.*.json
+data/state.json
+data/state.*.json
+data/learned_names.json
+data/report.html
+data/debug/
+.shots/
+shots/
+.tmpdata/
+.tmpdebug/
+*.log
+config.local.yaml

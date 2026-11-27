@@ -1,0 +1,350 @@
+"""PySide6 + QFluentWidgets 图形界面（和 ok-ww / ok-nte 同一套 UI 技术栈）。"""
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
+
+try:
+    from qfluentwidgets import PlainTextEdit as LogEdit
+except ImportError:      # 极简情况下退回原生控件
+    from PySide6.QtWidgets import QPlainTextEdit as LogEdit
+
+from qfluentwidgets import (
+    CaptionLabel, CheckBox, FluentIcon as FIF, FluentWindow, IndeterminateProgressBar,
+    InfoBar, InfoBarPosition, NavigationItemPosition, PrimaryPushButton, PushSettingCard,
+    SegmentedWidget, SettingCardGroup, SubtitleLabel, TitleLabel,
+    setTheme, setThemeColor, Theme,
+)
+
+from .models import POOL_CATEGORIES
+from .session import Session
+
+VK_F8 = 0x77
+VK_F9 = 0x78
+GOLD = "#e8b552"
+MUTED = "#9a94b8"
+
+
+class CollectWorker(QThread):
+    logSignal = Signal(str)
+    okSignal = Signal(str)
+    errSignal = Signal(str)
+
+    def __init__(self, data_dir: Path, cfg: dict, mode: int, pools: list[str]):
+        super().__init__()
+        self.data_dir = Path(data_dir)
+        self.cfg = cfg
+        self.mode = mode
+        self.pools = pools
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        try:
+            s = Session(self.data_dir, self.cfg, log=self.logSignal.emit, stop_event=self._stop)
+            s.prepare()
+            if self.mode == 0:
+                s.collect_auto(self.pools)
+            else:
+                s.collect_manual()
+            result = s.finalize()
+            detail = "　".join(f"{k} +{v['new']}" for k, v in result["detail"].items()
+                              if v["new"])
+            msg = f"新增 {result['new']} 条记录"
+            self.okSignal.emit(msg + ("　" + detail if detail else ""))
+        except Exception as e:
+            self.errSignal.emit(f"{type(e).__name__}: {e}")
+
+
+class HomePage(QWidget):
+    def __init__(self, window: "MainWindow"):
+        super().__init__()
+        self.setObjectName("homePage")
+        self.w = window
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(30, 22, 30, 22)
+        lay.setSpacing(12)
+
+        lay.addWidget(TitleLabel("观测记录采集"))
+        cap = CaptionLabel("只截屏 + 点鼠标，不注入进程、不碰网络。窗口会自动躲起来，采完自己回来。")
+        cap.setTextColor(MUTED, MUTED)
+        lay.addWidget(cap)
+
+        lay.addSpacing(10)
+        lay.addWidget(SubtitleLabel("采集方式"))
+        self.seg = SegmentedWidget(self)
+        self.seg.addItem("auto", "自动切页（脚本翻页）", onClick=lambda: self._on_mode(0))
+        self.seg.addItem("manual", "手动切页（自己翻，F9 结束）", onClick=lambda: self._on_mode(1))
+        self.seg.setCurrentItem("auto")
+        lay.addWidget(self.seg)
+
+        self.hint = CaptionLabel("")
+        self.hint.setTextColor(MUTED, MUTED)
+        self.hint.setWordWrap(True)
+        lay.addWidget(self.hint)
+
+        lay.addSpacing(10)
+        lay.addWidget(SubtitleLabel("要扫哪些卡池"))
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        self.chips: dict[str, CheckBox] = {}
+        for name in POOL_CATEGORIES:
+            cb = CheckBox(name)
+            cb.setChecked(True)
+            self.chips[name] = cb
+            row.addWidget(cb)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        lay.addSpacing(14)
+        self.btn = PrimaryPushButton(FIF.PLAY, "开始采集　F8")
+        self.btn.setFixedHeight(46)
+        self.btn.clicked.connect(self._toggle)
+        lay.addWidget(self.btn)
+
+        self.bar = IndeterminateProgressBar(self, start=False)
+        self.bar.setVisible(False)
+        lay.addWidget(self.bar)
+
+        lay.addSpacing(6)
+        lay.addWidget(SubtitleLabel("运行日志"))
+        self.logbox = LogEdit(self)
+        self.logbox.setReadOnly(True)
+        self.logbox.setFont(QFont("Consolas", 9))
+        lay.addWidget(self.logbox, 1)
+
+        self._on_mode(0)
+
+    # ---------- 交互 ----------
+    def _on_mode(self, v: int):
+        if v == 0:
+            self.hint.setText("点开始后本窗口会隐藏、把游戏切到前台，脚本自己点分类和右箭头翻页；"
+                              "扫完自动回来。中途按 F9 可随时中止。")
+        else:
+            self.hint.setText("点开始后你自己在游戏里翻页（也可以切分类），脚本每 0.9 秒截一次屏，"
+                              "画面变了才识别。翻完按 F9，窗口自动回来并合并数据。")
+
+    def current_mode(self) -> int:
+        return 0 if self.seg.currentRouteKey() in (None, "auto") else 1
+
+    def selected_pools(self) -> list[str]:
+        return [n for n, c in self.chips.items() if c.isChecked()]
+
+    def _toggle(self):
+        if self.w.worker and self.w.worker.isRunning():
+            self.w.stop_collect()
+        else:
+            self.w.start_collect()
+
+    def append_log(self, text: str):
+        self.logbox.appendPlainText(text)
+        self.logbox.verticalScrollBar().setValue(self.logbox.verticalScrollBar().maximum())
+
+
+class DataPage(QWidget):
+    def __init__(self, window: "MainWindow"):
+        super().__init__()
+        self.setObjectName("dataPage")
+        self.w = window
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(30, 22, 30, 22)
+        lay.setSpacing(12)
+
+        lay.addWidget(TitleLabel("数据"))
+        cap = CaptionLabel("记录只存在本地，不会上传任何服务器。")
+        cap.setTextColor(MUTED, MUTED)
+        lay.addWidget(cap)
+
+        self.stat = CaptionLabel("")
+        self.stat.setTextColor(MUTED, MUTED)
+        lay.addWidget(self.stat)
+
+        lay.addSpacing(10)
+        group = SettingCardGroup("文件", self)
+        group.addSettingCard(self._push_card("打开分析页", FIF.DOCUMENT, "分析页",
+                                             "data/report.html", self.w.open_report))
+        group.addSettingCard(self._push_card("重新生成", FIF.SYNC, "重新生成分析页",
+                                             "用当前 records.json 重新渲染", self.w.render_report))
+        group.addSettingCard(self._push_card("打开目录", FIF.FOLDER, "数据目录",
+                                             "records.json / state.json 都在这里", self.w.open_dir))
+        lay.addWidget(group)
+        lay.addStretch(1)
+
+    def _push_card(self, text, icon, title, content, fn):
+        card = PushSettingCard(text=text, icon=icon, title=title, content=content, parent=self)
+        card.clicked.connect(fn)
+        return card
+
+        self.refresh()
+
+    def refresh(self):
+        from .store import Store
+
+        store = Store(self.w.data_dir)
+        st = store.load_state(self.w.uid)
+        doc = store.load(self.w.uid)
+        n = len(doc.get("records", []))
+        self.stat.setText(
+            f"UID {st.get('uid') or '—'}    ·    记录 {n} 条    ·    上次导入 {st.get('last_import_at') or '从未导入'}"
+        )
+
+
+class MainWindow(FluentWindow):
+    def __init__(self, data_dir: Path, cfg: dict):
+        super().__init__()
+        self.data_dir = Path(data_dir)
+        self.cfg = cfg or {}
+        self.uid = ""
+        self.worker: CollectWorker | None = None
+        self.report_path = self.data_dir / "report.html"
+        self._prev_key: dict[int, bool] = {}
+
+        self.home = HomePage(self)
+        self.data = DataPage(self)
+        self.addSubInterface(self.home, FIF.PLAY, "采集")
+        self.addSubInterface(self.data, FIF.DOCUMENT, "数据", NavigationItemPosition.TOP)
+
+        self.resize(940, 780)
+        self.setWindowTitle("蓝色星原 · 观测记录采集")
+        try:
+            self.setMicaEffectEnabled(True)
+        except Exception:
+            pass
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll_keys)
+        self._timer.start(45)
+
+    # ---------- 采集控制 ----------
+    def start_collect(self):
+        pools = self.home.selected_pools()
+        if not pools:
+            self._toast("先选一个卡池", error=True)
+            return
+        self.worker = CollectWorker(self.data_dir, self.cfg, self.home.current_mode(), pools)
+        self.worker.logSignal.connect(self.home.append_log)
+        self.worker.okSignal.connect(self._on_ok)
+        self.worker.errSignal.connect(self._on_err)
+        self.home.btn.setText("采集中…　F9 结束")
+        self.home.bar.setVisible(True)
+        self.home.bar.start()
+        self.home.append_log("—— 开始 ——")
+        self.hide()
+        QTimer.singleShot(150, self.worker.start)
+
+    def stop_collect(self):
+        if self.worker:
+            self.worker.stop()
+            self.home.append_log("收到 F9，正在收尾…")
+
+    def _show_back(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        try:
+            from .capture import focus_window
+
+            focus_window(int(self.winId()))
+        except Exception:
+            pass
+
+    def _on_ok(self, msg: str):
+        self._reset_ui()
+        self._show_back()
+        self.home.append_log("—— 结束 ——")
+        self.render_report(silent=True)
+        from .store import Store
+        st = Store(self.data_dir).load_state(self.uid)
+        self.uid = st.get("uid") or self.uid
+        self.data.refresh()
+        self._toast(msg)
+
+    def _on_err(self, msg: str):
+        self._reset_ui()
+        self._show_back()
+        self.home.append_log(msg)
+        self._toast(msg, error=True)
+
+    def _reset_ui(self):
+        self.home.btn.setText("再采一次　F8")
+        self.home.bar.stop()
+        self.home.bar.setVisible(False)
+
+    def _toast(self, text: str, error: bool = False):
+        fn = InfoBar.error if error else InfoBar.success
+        try:
+            fn(title="出错了" if error else "完成", content=text, orient=Qt.Horizontal,
+               isClosable=True, position=InfoBarPosition.TOP,
+               duration=4000 if error else 3000, parent=self)
+        except Exception:
+            pass
+
+    # ---------- 全局热键 ----------
+    def _poll_keys(self):
+        for vk, act in ((VK_F8, self._hot_start), (VK_F9, self._hot_stop)):
+            down = bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+            if down and not self._prev_key.get(vk):
+                act()
+            self._prev_key[vk] = down
+
+    def _hot_start(self):
+        if not (self.worker and self.worker.isRunning()):
+            self.start_collect()
+
+    def _hot_stop(self):
+        if self.worker and self.worker.isRunning():
+            self.stop_collect()
+
+    # ---------- 文件 ----------
+    def render_report(self, silent: bool = False):
+        from .report import render
+        from .store import Store
+
+        try:
+            doc = Store(self.data_dir).load(self.uid)
+            self.report_path.write_text(render(doc), encoding="utf-8")
+            if not silent:
+                self._toast(f"已更新 {self.report_path.name}")
+        except Exception as e:
+            if not silent:
+                self._toast(f"生成失败：{e}", error=True)
+        return self.report_path
+
+    def open_report(self):
+        if not self.report_path.exists():
+            self.render_report(silent=True)
+        if self.report_path.exists():
+            os.startfile(str(self.report_path))
+        else:
+            self._toast("还没有数据，先采一次", error=True)
+
+    def open_dir(self):
+        os.startfile(str(self.data_dir))
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait(1500)
+        super().closeEvent(event)
+
+
+def run(data_dir: Path, cfg: dict | None = None):
+    app = QApplication(sys.argv)
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    setTheme(Theme.DARK)
+    setThemeColor(QColor(GOLD))
+
+    w = MainWindow(Path(data_dir), cfg or {})
+    w.show()
+    sys.exit(app.exec())
