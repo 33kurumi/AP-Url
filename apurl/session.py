@@ -47,13 +47,23 @@ class Session:
 
     # ---------------- 准备 ----------------
     def prepare(self) -> None:
-        from .capture import (find_hwnd, find_window, focus_window, frame_is_black,
-                              grab, is_fullscreen)
+        from .capture import (find_hwnd, find_hwnd_by_exe, focus_window, frame_is_black,
+                              grab, is_fullscreen, window_info, window_rect)
         from .parser import read_uid
 
-        self.hwnd = find_hwnd(self.title)
+        exe = (self.cfg.get("process_name") or "AzurPromilia.exe").strip()
+        self.hwnd = find_hwnd_by_exe(exe) or 0
         if not self.hwnd:
-            raise RuntimeError(f"找不到游戏窗口「{self.title}」。先把游戏打开，别最小化。")
+            self.log(f"没找到进程 {exe} 的窗口，退回按标题「{self.title}」匹配（可能抓到启动器）")
+            self.hwnd = find_hwnd(self.title) or 0
+        if not self.hwnd:
+            raise RuntimeError(f"找不到游戏窗口：进程 {exe} / 标题「{self.title}」。"
+                               "先把游戏打开、别最小化。")
+
+        info = window_info(self.hwnd)
+        self.log(f"抓到窗口：{info['title']}　PID {info['pid']}　{info['exe']}")
+        if info["exe"] and exe and info["exe"].lower() != exe.lower():
+            self.log(f"注意：窗口进程是 {info['exe']}，不是 {exe}")
 
         if is_fullscreen(self.hwnd):
             self.log("提示：游戏是全屏。若截屏全黑，请把显示模式改成「窗口化」或「无边框全屏」。")
@@ -61,7 +71,7 @@ class Session:
         focus_window(self.hwnd)
         time.sleep(0.45)
 
-        self.rect = find_window(self.title)
+        self.rect = window_rect(self.hwnd)
         if not self.rect:
             raise RuntimeError("窗口拿不到尺寸，可能被最小化了。")
 
@@ -86,7 +96,8 @@ class Session:
         from .walker import Walker
 
         old_fps = self._old_fps()
-        walker = Walker(self.dic, self.engine, {**self.cfg, "window_title": self.title},
+        walker = Walker(self.dic, self.engine,
+                        {**self.cfg, "window_title": self.title, "hwnd": self.hwnd},
                         stop_event=self.stop)
         for cat in pools:
             if self.stop.is_set():
@@ -102,33 +113,63 @@ class Session:
 
     # ---------------- 手动切页 ----------------
     def collect_manual(self) -> dict:
+        """抓图和 OCR 拆成两个线程：抓图很便宜，OCR 要 2~4 秒，不能让 OCR 拖住抓图。"""
+        import queue
+
         from .capture import grab
         from .layout import find_panel
         from .parser import parse_page
 
-        self.log("手动模式：你去游戏里翻页（也可以切分类），画面一变我就识别。翻完按 F9。")
-        prev = None
+        interval = float(self.cfg.get("manual_interval", 0.35))
+        diff_thr = float(self.cfg.get("manual_diff", 1.2))
+        self.log(f"手动模式：你去翻页（也可以切分类），每 {interval:.2f}s 抓一次图，翻完按 F9。")
+
+        frames: "queue.Queue" = queue.Queue(maxsize=8)
+        lost = [0]
+
+        def grabber():
+            prev = None
+            while not self.stop.is_set() and self.rect:
+                try:
+                    img = grab(self.rect)
+                except Exception:
+                    time.sleep(interval)
+                    continue
+                p = find_panel(img)
+                if p is None:
+                    time.sleep(interval)
+                    continue
+                x, y, w, h = p
+                crop = img[y:y + h, x:x + w].copy()   # 只留面板，OCR 快一倍
+                sig = _signature(crop)
+                if prev is not None and _diff(prev, sig) < diff_thr:
+                    time.sleep(interval)
+                    continue
+                prev = sig
+                if frames.full():
+                    try:
+                        frames.get_nowait()
+                        lost[0] += 1
+                    except queue.Empty:
+                        pass
+                frames.put_nowait(crop)
+                time.sleep(interval + 0.3)            # 等画面稳定，别连拍同一页
+
+        t = threading.Thread(target=grabber, daemon=True)
+        t.start()
+
         pages = 0
         while not self.stop.is_set():
-            if not self.rect:
-                break
-            img = grab(self.rect)
-            sig = _signature(img)
-            if prev is not None and _diff(prev, sig) < 1.2:
-                time.sleep(0.5)
+            try:
+                crop = frames.get(timeout=0.4)
+            except queue.Empty:
                 continue
-            prev = sig
-
-            if find_panel(img) is None:
-                time.sleep(0.8)
-                continue
-
-            page, _meta = parse_page(img, self.engine, self.dic, page_no=pages + 1)
+            hh, ww = crop.shape[:2]
+            page, _meta = parse_page(crop, self.engine, self.dic, page_no=pages + 1,
+                                     panel=(0, 0, ww, hh))
             if page.empty or not page.rows:
                 self.log("这一页没有记录（空池或已到末尾）")
-                time.sleep(0.8)
                 continue
-
             pages += 1
             pool = page.rows[0].pool_category or "未知"
             keep = self._absorb(pool, page.rows)
@@ -137,7 +178,9 @@ class Session:
                 self.log(f"第 {pages} 页 · {pool} · {page.rows[0].time} → 新增 {len(keep)} 条")
             else:
                 self.log(f"第 {pages} 页 · {pool} → 全是已有记录，跳过")
-            time.sleep(0.45)
+
+        if lost[0]:
+            self.log(f"提示：翻页比识别快，有 {lost[0]} 帧被覆盖（可以减小抓图间隔）")
         return self.collected
 
     # ---------------- 去重 / 落盘 ----------------

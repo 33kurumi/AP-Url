@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import time
 from ctypes import wintypes
+from pathlib import Path
 
 import numpy as np
 
@@ -71,6 +72,70 @@ def find_window(title_part: str) -> tuple[int, int, int, int] | None:
     if hwnd is None:
         return None
     return window_rect(hwnd)
+
+
+def exe_of_pid(pid: int) -> str:
+    """进程的 exe 全路径（拿不到就返回空串）。"""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(1024)
+        ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        return buf.value if ok else ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def find_hwnd_by_exe(exe_name: str) -> int | None:
+    """按进程 exe 名找主窗口（比按标题可靠：启动器和游戏都叫「蓝色星原」）。"""
+    enable_dpi_awareness()
+    import win32gui
+    import win32process
+
+    target = exe_name.lower().strip()
+    if not target:
+        return None
+    best: list[tuple[int, int]] = []
+
+    def _cb(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        if not win32gui.GetWindowText(hwnd):
+            return
+        if win32gui.GetWindow(hwnd, 4):        # GW_OWNER：跳过对话框/子窗口
+            return
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        if (r - l) < 800 or (b - t) < 600:     # 跳过工具窗口
+            return
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        path = exe_of_pid(pid)
+        if path and path.lower().endswith("\\" + target):
+            best.append((hwnd, (r - l) * (b - t)))
+
+    win32gui.EnumWindows(_cb, None)
+    if not best:
+        return None
+    return max(best, key=lambda x: x[1])[0]
+
+
+def window_info(hwnd: int) -> dict:
+    """标题 / PID / 进程名，用来在日志里确认「抓的是不是游戏那个窗口」。"""
+    import win32gui
+    import win32process
+
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    path = exe_of_pid(pid)
+    return {
+        "hwnd": hwnd,
+        "title": win32gui.GetWindowText(hwnd),
+        "pid": pid,
+        "exe": Path(path).name if path else "",
+        "path": path,
+    }
 
 
 def focus_window(hwnd: int) -> bool:

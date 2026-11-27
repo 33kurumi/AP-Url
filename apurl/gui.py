@@ -1,6 +1,7 @@
 """PySide6 + QFluentWidgets 图形界面（和 ok-ww / ok-nte 同一套 UI 技术栈）。"""
 from __future__ import annotations
 
+import json
 import ctypes
 import os
 import sys
@@ -9,7 +10,9 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget,
+)
 
 try:
     from qfluentwidgets import PlainTextEdit as LogEdit
@@ -17,10 +20,10 @@ except ImportError:      # 极简情况下退回原生控件
     from PySide6.QtWidgets import QPlainTextEdit as LogEdit
 
 from qfluentwidgets import (
-    CaptionLabel, CheckBox, FluentIcon as FIF, FluentWindow, IndeterminateProgressBar,
-    InfoBar, InfoBarPosition, NavigationItemPosition, PrimaryPushButton, PushSettingCard,
-    SegmentedWidget, SettingCardGroup, SubtitleLabel, TitleLabel,
-    setTheme, setThemeColor, Theme,
+    CaptionLabel, CheckBox, DoubleSpinBox, FluentIcon as FIF, FluentWindow,
+    IndeterminateProgressBar, InfoBar, InfoBarPosition, MessageBoxBase,
+    NavigationItemPosition, PrimaryPushButton, PushSettingCard, SegmentedWidget,
+    SettingCardGroup, SubtitleLabel, TitleLabel, setTheme, setThemeColor, Theme,
 )
 
 from .models import POOL_CATEGORIES
@@ -106,6 +109,32 @@ class HomePage(QWidget):
         row.addStretch(1)
         lay.addLayout(row)
 
+        lay.addSpacing(10)
+        lay.addWidget(SubtitleLabel("节奏"))
+        row2 = QHBoxLayout()
+        row2.setSpacing(10)
+        row2.addWidget(CaptionLabel("手动抓图间隔"))
+        self.spin_grab = DoubleSpinBox()
+        self.spin_grab.setRange(0.15, 2.0)
+        self.spin_grab.setSingleStep(0.05)
+        self.spin_grab.setDecimals(2)
+        self.spin_grab.setValue(0.35)
+        self.spin_grab.setSuffix(" s")
+        self.spin_grab.setFixedWidth(118)
+        row2.addWidget(self.spin_grab)
+        row2.addSpacing(20)
+        row2.addWidget(CaptionLabel("自动翻页等待"))
+        self.spin_page = DoubleSpinBox()
+        self.spin_page.setRange(0.4, 5.0)
+        self.spin_page.setSingleStep(0.1)
+        self.spin_page.setDecimals(1)
+        self.spin_page.setValue(1.1)
+        self.spin_page.setSuffix(" s")
+        self.spin_page.setFixedWidth(118)
+        row2.addWidget(self.spin_page)
+        row2.addStretch(1)
+        lay.addLayout(row2)
+
         lay.addSpacing(14)
         self.btn = PrimaryPushButton(FIF.PLAY, "开始采集　F8")
         self.btn.setFixedHeight(46)
@@ -131,8 +160,8 @@ class HomePage(QWidget):
             self.hint.setText("点开始后本窗口会隐藏、把游戏切到前台，脚本自己点分类和右箭头翻页；"
                               "扫完自动回来。中途按 F9 可随时中止。")
         else:
-            self.hint.setText("点开始后你自己在游戏里翻页（也可以切分类），脚本每 0.9 秒截一次屏，"
-                              "画面变了才识别。翻完按 F9，窗口自动回来并合并数据。")
+            self.hint.setText("点开始后你自己在游戏里翻页（也可以切分类），工具按上面的抓图间隔抓屏，"
+                              "画面变了才送去识别。翻完按 F9，窗口自动回来并合并数据。")
 
     def current_mode(self) -> int:
         return 0 if self.seg.currentRouteKey() in (None, "auto") else 1
@@ -149,6 +178,47 @@ class HomePage(QWidget):
     def append_log(self, text: str):
         self.logbox.appendPlainText(text)
         self.logbox.verticalScrollBar().setValue(self.logbox.verticalScrollBar().maximum())
+
+
+class LimitedDialog(MessageBoxBase):
+    """勾选哪些角色算「限定 UP」。"""
+
+    def __init__(self, names: list[str], selected: list[str], parent=None):
+        super().__init__(parent)
+        self.viewLayout.addWidget(SubtitleLabel("限定角色", self))
+        tip = CaptionLabel("出金命中勾选的角色算「不歪」，其余算「歪」。一个都不勾就不统计。", self)
+        tip.setTextColor(MUTED, MUTED)
+        tip.setWordWrap(True)
+        self.viewLayout.addWidget(tip)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setMinimumHeight(360)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setContentsMargins(2, 6, 2, 6)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(2)
+
+        self.boxes: dict[str, CheckBox] = {}
+        sel = set(selected)
+        if not names:
+            grid.addWidget(CaptionLabel("还没有角色名单，先跑一次 scripts/fetch_avatars.py", body), 0, 0)
+        for i, nm in enumerate(sorted(names)):
+            cb = CheckBox(nm, body)
+            cb.setChecked(nm in sel)
+            self.boxes[nm] = cb
+            grid.addWidget(cb, i // 3, i % 3)
+        scroll.setWidget(body)
+        self.viewLayout.addWidget(scroll)
+
+        self.yesButton.setText("保存")
+        self.cancelButton.setText("取消")
+        self.widget.setMinimumWidth(600)
+
+    def selected(self) -> list[str]:
+        return [nm for nm, cb in self.boxes.items() if cb.isChecked()]
 
 
 class DataPage(QWidget):
@@ -170,6 +240,13 @@ class DataPage(QWidget):
         self.stat.setTextColor(MUTED, MUTED)
         lay.addWidget(self.stat)
 
+        lay.addSpacing(6)
+        g2 = SettingCardGroup("统计口径", self)
+        self.limited_card = self._push_card("选择…", FIF.TAG, "限定角色",
+                                            "没选的话不算不歪率", self.w.pick_limited)
+        g2.addSettingCard(self.limited_card)
+        lay.addWidget(g2)
+
         lay.addSpacing(10)
         group = SettingCardGroup("文件", self)
         group.addSettingCard(self._push_card("打开分析页", FIF.DOCUMENT, "分析页",
@@ -186,9 +263,8 @@ class DataPage(QWidget):
         card.clicked.connect(fn)
         return card
 
-        self.refresh()
-
     def refresh(self):
+        from .banners import load as load_banners
         from .store import Store
 
         store = Store(self.w.data_dir)
@@ -198,6 +274,9 @@ class DataPage(QWidget):
         self.stat.setText(
             f"UID {st.get('uid') or '—'}    ·    记录 {n} 条    ·    上次导入 {st.get('last_import_at') or '从未导入'}"
         )
+        lim = load_banners(self.w.data_dir)
+        self.limited_card.setContent(f"已选 {len(lim)} 个：{'、'.join(lim[:4])}"
+                                     + ("…" if len(lim) > 4 else "") if lim else "没选的话不算不歪率")
 
 
 class MainWindow(FluentWindow):
@@ -226,13 +305,18 @@ class MainWindow(FluentWindow):
         self._timer.timeout.connect(self._poll_keys)
         self._timer.start(45)
 
+        try:
+            self.data.refresh()
+        except Exception:
+            pass
+
     # ---------- 采集控制 ----------
     def start_collect(self):
         pools = self.home.selected_pools()
         if not pools:
             self._toast("先选一个卡池", error=True)
             return
-        self.worker = CollectWorker(self.data_dir, self.cfg, self.home.current_mode(), pools)
+        self.worker = CollectWorker(self.data_dir, self._cfg_with_ui(), self.home.current_mode(), pools)
         self.worker.logSignal.connect(self.home.append_log)
         self.worker.okSignal.connect(self._on_ok)
         self.worker.errSignal.connect(self._on_err)
@@ -242,6 +326,14 @@ class MainWindow(FluentWindow):
         self.home.append_log("—— 开始 ——")
         self.hide()
         QTimer.singleShot(150, self.worker.start)
+
+    def _cfg_with_ui(self) -> dict:
+        """把界面上的两个节奏参数合并进配置。"""
+        return {
+            **self.cfg,
+            "manual_interval": float(self.home.spin_grab.value()),
+            "page_delay": float(self.home.spin_page.value()),
+        }
 
     def stop_collect(self):
         if self.worker:
@@ -306,6 +398,33 @@ class MainWindow(FluentWindow):
         if self.worker and self.worker.isRunning():
             self.stop_collect()
 
+    # ---------- 限定名单 ----------
+    def pick_limited(self):
+        from .banners import load as load_banners, save as save_banners
+        from .store import Store
+
+        cand: set[str] = set()
+        try:
+            cand |= set(json.loads((self.data_dir / "avatars.json").read_text(encoding="utf-8")))
+        except Exception:
+            pass
+        try:
+            doc = Store(self.data_dir).load(self.uid)
+            for r in doc.get("records", []):
+                if int(r.get("stars", 0) or 0) >= 5:
+                    cand.add(str(r.get("name", "")))
+        except Exception:
+            pass
+        cand = {c for c in cand if c}
+
+        dlg = LimitedDialog(sorted(cand), load_banners(self.data_dir), self)
+        if not dlg.exec():
+            return
+        save_banners(self.data_dir, dlg.selected())
+        self.data.refresh()
+        self.render_report(silent=True)
+        self._toast(f"已保存限定名单（{len(dlg.selected())} 个）")
+
     # ---------- 文件 ----------
     def render_report(self, silent: bool = False):
         from .report import render
@@ -313,7 +432,7 @@ class MainWindow(FluentWindow):
 
         try:
             doc = Store(self.data_dir).load(self.uid)
-            self.report_path.write_text(render(doc), encoding="utf-8")
+            self.report_path.write_text(render(doc, self.data_dir), encoding="utf-8")
             if not silent:
                 self._toast(f"已更新 {self.report_path.name}")
         except Exception as e:

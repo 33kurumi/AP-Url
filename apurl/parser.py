@@ -75,11 +75,16 @@ def parse_page(
     page_no: int = 1,
     hint_category: str = "",
     debug_dir: Path | None = None,
+    panel: tuple[int, int, int, int] | None = None,
 ) -> tuple[Page, dict]:
-    """返回 (Page, meta)。meta 里带面板框和原始 OCR 结果，方便调参。"""
+    """返回 (Page, meta)。meta 里带面板框和原始 OCR 结果，方便调参。
+
+    panel 显式传入时说明 img 已经是裁好的面板图（手动模式为了省 OCR 时间会先裁再排队）。
+    """
     meta: dict = {"panel": None, "items": 0, "empty_text": False}
 
-    panel = find_panel(img)
+    if panel is None:
+        panel = find_panel(img)
     if panel is None:
         meta["error"] = "panel_not_found"
         return Page(page_no=page_no, rows=[]), meta

@@ -8,8 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+from .paths import data_dir, pkg_root
+
+PROJECT_ROOT = pkg_root()
+DATA_DIR = data_dir()
 
 
 def imread_unicode(path: Path) -> np.ndarray | None:
@@ -24,8 +26,11 @@ def imread_unicode(path: Path) -> np.ndarray | None:
 
 def load_config(path: str | None) -> dict:
     if not path:
-        local = PROJECT_ROOT / "config.local.yaml"
-        path = str(local) if local.exists() else None
+        # exe 版的数据目录在 <exe 同级>\data，配置也跟着放那儿，别让用户去 _internal 里找
+        for cand in (data_dir() / "config.local.yaml", PROJECT_ROOT / "config.local.yaml"):
+            if cand.exists():
+                path = str(cand)
+                break
     if not path:
         return {}
     p = Path(path)
@@ -177,7 +182,7 @@ def cmd_report(args):
         print(f"找不到 {src}", file=sys.stderr)
         return 2
     doc = json.loads(src.read_text(encoding="utf-8"))
-    html = render(doc)
+    html = render(doc, src.parent)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")

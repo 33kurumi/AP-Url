@@ -1,9 +1,20 @@
+# 一次性装完：pip install -r requirements.txt
+# 这个项目就是 GUI 工具，命令行只是附带，所以界面依赖是必需项。
+
+# --- 读屏 / OCR ---
 rapidocr_onnxruntime>=1.3.24
 onnxruntime>=1.16
 opencv-python>=4.8
 numpy>=1.24
 Pillow>=10.0
+
+# --- Windows 抓窗口 / 截图 / 点击 ---
 mss>=9.0
 pyautogui>=0.9.54
 PyYAML>=6.0
 pywin32>=306; sys_platform == "win32"
+
+# --- 界面：和 ok-ww / ok-nte / BAAH 同一套（PySide6 + Fluent + 无边框）---
+PySide6>=6.6
+PySide6-Fluent-Widgets>=1.7
+PySideSix-Frameless-Window>=0.7

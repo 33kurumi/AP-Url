@@ -41,7 +41,13 @@ class Walker:
     # ---------- 基础动作 ----------
     def _rect(self):
         if self.rect is None:
-            self.rect = find_window(self.window_title)
+            hwnd = self.cfg.get("hwnd")
+            if hwnd:
+                from .capture import window_rect
+
+                self.rect = window_rect(int(hwnd)) or None
+            if self.rect is None:
+                self.rect = find_window(self.window_title)
             if self.rect is None:
                 raise RuntimeError(f"找不到窗口：{self.window_title}（请把游戏窗口打开并取消最小化）")
         return self.rect

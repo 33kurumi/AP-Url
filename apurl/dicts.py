@@ -3,7 +3,10 @@ import json
 from difflib import SequenceMatcher
 from pathlib import Path
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+from .paths import asset, data_dir
+
+DATA_DIR = data_dir()                       # 用户数据（可写）
+ASSET_DATA = asset("data")                  # 包内词典（只读）
 LEARNED_PATH = DATA_DIR / "learned_names.json"
 
 
@@ -13,7 +16,7 @@ def _ratio(a: str, b: str) -> float:
 
 class Dictionary:
     def __init__(self, path: Path | None = None):
-        path = path or (DATA_DIR / "mappings.json")
+        path = path or (ASSET_DATA / "mappings.json")
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         self.resource_version: str = raw.get("resource_version", "")
         # {"1": "弦定观测", ...}

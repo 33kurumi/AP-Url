@@ -18,10 +18,6 @@ dependencies = [
     "pyautogui>=0.9.54",
     "PyYAML>=6.0",
     "pywin32>=306; sys_platform == 'win32'",
-]
-
-[project.optional-dependencies]
-gui = [
     "PySide6>=6.6",
     "PySide6-Fluent-Widgets>=1.7",
     "PySideSix-Frameless-Window>=0.7",

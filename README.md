@@ -66,11 +66,10 @@
 ## 安装
 
 ```bash
-pip install -r requirements.txt      # 核心（OCR / 截屏 / 点击）
-pip install -r requirements-gui.txt  # 图形界面（可选，不跑界面可以不装）
+pip install -r requirements.txt
 ```
 
-建议 Python 3.10+。OCR 模型随包自带，不需要额外下载。
+建议 Python 3.10+。OCR 模型随包自带，不需要额外下载。界面依赖（PySide6 + QFluentWidgets）也在里面 —— 这就是个 GUI 工具，不需要拆成两份。
 
 Windows 上如果 `python` 指向的不是你常用的解释器，装的时候和跑的时候都写绝对路径，例如：
 
@@ -108,9 +107,13 @@ python run.py gui      # 等价写法
 | 操作 | 说明 |
 |---|---|
 | **自动切页** | 点开始后工具窗口自动隐藏，把游戏切到前台，脚本自己点左侧分类、点右箭头翻页，扫完自动回到工具窗口 |
-| **手动切页** | 点开始后你自己在游戏里翻页 / 切分类，工具每 0.9 s 截一次屏，画面变了才识别一次；翻完按 F9 |
+| **手动切页** | 点开始后你自己在游戏里翻页 / 切分类，工具按「手动抓图间隔」（默认 0.35 s）抓屏，**画面变了才送去识别**；翻完按 F9 |
 | `F8` | 开始 / 结束 |
 | `F9` | 中止并收尾（已采到的数据照样入库） |
+
+手动模式的抓图和 OCR 是两个线程：抓图只管截屏 + 裁面板，识别慢（2~4 s/页）也不会把抓图卡住。每抓一帧后会静置 0.3 s 等翻页动画走完，所以实际节拍 ≈「抓图间隔」+ 0.3 s，默认 0.35 时约 0.65 s 一帧，比手翻页快得多。
+
+中间用 8 帧缓冲队列，你翻得比识别快时会丢最旧的一帧并在日志里报数，所以不会静默漏页。真嫌漏就把间隔调小。
 
 采完窗口会自动弹回前台，并顺手把分析页生成为 `data/report.html`，点「打开分析页」直接看。
 
@@ -144,15 +147,76 @@ python run.py state
 
 运行前把游戏窗口打开、停在「观测记录」界面（`概率说明 → 历史记录`）。
 
-### 打包成 exe（可选）
+### 双击启动（AP-Url.exe）
 
-```bash
-pip install pyinstaller
-pyinstaller -F -w -n AP-Url --add-data "data/mappings.json;data" --add-data "apurl/templates/report.html;apurl/templates" run.py
+项目根目录的 `AP-Url.exe` 只是一个**启动器**，130~190 KB（随图标大小浮动）—— 它做的事就是替你敲一遍 `pythonw run.py`：
+
+- 不打包 Python、不打包 Qt，界面和依赖全用你本机已经装好的那套
+- 无控制台窗口，找不到 Python 会弹窗告诉你缺什么
+- 启动时按顺序找解释器：`APURL_PYTHON` 环境变量 → 项目根 `python.txt`（写一行 pythonw.exe 全路径）→ `.venv\Scripts\pythonw.exe` → `%LOCALAPPDATA%\Programs\Python\Python3xx\` → `PATH`
+- 必须和 `run.py` 放在同一层，不然会提示找不到入口
+
+重新编译（换图标 / 改提示文案后）：
+
+```powershell
+.\build_launcher.ps1     # 用系统自带 csc，产物 130 KB
 ```
 
-`rapidocr_onnxruntime` 的 onnx 模型在包目录里，PyInstaller 会自动收；如果打包后提示找不到模型，加 `--collect-data rapidocr_onnxruntime`。Qt 版界面打包时建议去掉 `-F`（单文件启动慢），并在 spec 里加 `--collect-data qfluentwidgets`。
+源码是 `launcher.cs`。图标取 `assets\icon.ico`，体积随后随图标大小变（约 130 KB ~ 190 KB）。
 
+**换图标**：csc 只认「多尺寸 ico，且含 16/32/48 这些小尺寸 BMP 条目」。网上转换器、或 `Icon.save(sizes=[(256,256)])` 这种只有 256 一张的 ico，会直接编译失败。所以先把方图裁好，再用一行 PIL 打包：
+
+```powershell
+python -c "from PIL import Image; Image.open('your.png').convert('RGBA').resize((256,256)).save('assets/icon.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
+.\build_launcher.ps1
+```
+
+现用图标是从游戏立绘裁出来的头部特写（原图取了中间 72% 的方形）。`assets\备用.ico` 是更早那版紫色星图，留着当备份。
+
+换完图标如果资源管理器还显示旧图，那是 **Windows 图标缓存**在作怪（`iconcache_16/32/48/256/768.db` 按尺寸分库存，列表视图和超大图标各读一条）。exe 本身没问题 —— 用 `PrivateExtractIcons` 从 exe 里直接抓 16/32/48/256，四个尺寸都是新图。清缓存：
+
+```powershell
+ie4uinit.exe -show
+Stop-Process -Name explorer -Force
+Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force
+Start-Process explorer.exe
+```
+
+`build_launcher.ps1` 保持纯 ASCII 有一个原因：Windows PowerShell 5.1 读「无 BOM 的 UTF-8」会按 GBK 解码，脚本里的中文注释会变乱码，连带把字符串引号弄坏，`& $csc` 那几行直接解析报错（"必须在 / 运算符后面提供一个值表达式"）。改脚本时别再塞中文进去。
+
+想换成免装 Python 的绿色包（自带运行时、约 74 MB 单文件）也能做，那是 PyInstaller 单文件打包；但既然你自己机器上库都装齐了，启动器这条路更轻，改代码也不用重新打包。
+
+命令行子命令（`state` / `report`）直接用 `python run.py ...` 跑。
+
+
+## 角色头像
+
+分析页的五星卡片会显示头像。头像不是按名字去猜，而是走了一条更硬的路：wiki 上官方立绘缩略图的文件名就是游戏内资源名 `Tex_icon_hero_get_<物品ID>.png`，而 `data/mappings.json` 里每条记录正好有 `1:<物品ID>` 这个键 —— 所以直接拿 ID 拼文件名去取，OCR 把名字纠错错了也不影响。
+
+```bash
+python scripts/fetch_avatars.py            # 抓全部（约 24 个角色）
+python scripts/fetch_avatars.py 法兰塔 枫糖  # 只补某几个
+```
+
+- 图片缓存到 `data/avatars/`，**不进 git**（版权 + 体积）；映射表 `data/avatars.json` 入库。
+- 缓存不在时，报告页会直接引用 wiki 的图片 URL，联网也有图；断网才退回名字首字的色块。
+- `岚境之灵`、`焰境之灵`、`魂引` 这类是道具/灵装，wiki 上没有 `hero_get` 图标，因此仍然显示首字占位。
+
+图片来源是 B 站 wiki（`wiki.biligame.com/ap`）的 MediaWiki API：先按 `Tex_icon_hero_get_<ID>` 查 `File:` 命名空间拿到缩略图地址（256 px），再下载。不抓 HTML、不猜 hash 路径，所以脚本很轻，角色更新后重跑一次就行。
+
+## 限定角色与不歪率
+
+出金到底算不算「歪」，取决于这期 UP 的是谁，工具没法替你猜，所以做成手选：
+
+**数据页 → 统计口径 → 限定角色 → 选择…**，弹窗按 3 列列出所有角色，勾上你认的限定/UP 角色，保存到 `data/banners.json`（属于个人设置，不进 git）。
+
+选完之后：
+
+- 分析页四宫格多出「不歪率」和「歪」两格，不歪率 = 中 UP 金数 / 判定过的金数
+- 每张五星卡片右上角标 `UP`（金色）或 `歪`（红色）
+- 一个都不勾就不显示这两格，不会硬算
+
+判定按名字精确匹配（会先去掉 `法兰塔(4星)` 这种 OCR 尾巴），所以改名/换皮不影响已有记录。
 
 ## 增量导入与防重合
 
@@ -246,13 +310,22 @@ apurl/
   templates/report.html   分析页模板
 data/
   mappings.json   卡池 / 分类 / 道具 种子词典
+  avatars.json    名字 → 头像文件 / wiki 链接
+  avatars/        头像缓存（脚本抓的，不进 git）
+  banners.json    限定角色名单（界面上勾选，不进 git）
   learned_names.json  运行时学习到的新名字（可选）
   records.json    抽卡记录
   state.json      导入进度
   report.html     分析页（运行时生成）
-run.py            免安装入口
-requirements.txt      核心依赖
-requirements-gui.txt  界面依赖
+assets/
+  icon.ico        exe 图标（换成你自己的要重新打包）
+  icon.png        图标源图
+scripts/
+  fetch_avatars.py   抓角色头像
+run.py            免安装入口（启动器就是跑它）
+launcher.cs       启动器源码
+build_launcher.ps1  编译启动器
+requirements.txt  依赖（读屏 + OCR + 界面一次装完）
 ```
 
 ## 免责
