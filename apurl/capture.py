@@ -171,6 +171,52 @@ def focus_window(hwnd: int) -> bool:
         return False
 
 
+def _token_elevated(hproc) -> bool:
+    TOKEN_QUERY = 0x0008
+    TOKEN_ELEVATION = 20
+    advapi = ctypes.windll.advapi32
+    k32 = ctypes.windll.kernel32
+    h = ctypes.c_void_p()
+    if not advapi.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(h)):
+        return False
+    try:
+        val = ctypes.c_ulong(0)
+        size = ctypes.c_ulong(0)
+        ok = advapi.GetTokenInformation(h, TOKEN_ELEVATION, ctypes.byref(val),
+                                        ctypes.sizeof(val), ctypes.byref(size))
+        return bool(ok and val.value)
+    finally:
+        k32.CloseHandle(h)
+
+
+def process_elevated(pid: int) -> bool:
+    """目标进程是否管理员权限。"""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return False
+    try:
+        return _token_elevated(h)
+    finally:
+        k32.CloseHandle(h)
+
+
+def self_elevated() -> bool:
+    """本进程是否管理员权限。"""
+    return _token_elevated(ctypes.windll.kernel32.GetCurrentProcess())
+
+
+def is_foreground(hwnd: int) -> bool:
+    """窗口是否在前台。模拟点击前必须确认，否则点的是你自己正在看的窗口。"""
+    try:
+        import win32gui
+
+        return win32gui.GetForegroundWindow() == int(hwnd)
+    except Exception:
+        return False
+
+
 def is_fullscreen(hwnd: int) -> bool:
     """窗口是否铺满它所在的那块屏（全屏 / 无边框全屏都算）。"""
     import win32api

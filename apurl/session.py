@@ -48,7 +48,8 @@ class Session:
     # ---------------- 准备 ----------------
     def prepare(self) -> None:
         from .capture import (find_hwnd, find_hwnd_by_exe, focus_window, frame_is_black,
-                              grab, is_fullscreen, window_info, window_rect)
+                              grab, is_fullscreen, process_elevated, self_elevated,
+                              window_info, window_rect)
         from .parser import read_uid
 
         exe = (self.cfg.get("process_name") or "AzurPromilia.exe").strip()
@@ -67,6 +68,13 @@ class Session:
 
         if is_fullscreen(self.hwnd):
             self.log("提示：游戏是全屏。若截屏全黑，请把显示模式改成「窗口化」或「无边框全屏」。")
+
+        try:
+            if process_elevated(info["pid"]) and not self_elevated():
+                self.log("⚠ 游戏是管理员权限、本程序不是：Windows 的 UIPI 会拦掉模拟点击"
+                         "（表现为能截图、点了没反应）。请右键 AP-Url.exe「以管理员身份运行」。")
+        except Exception:
+            pass
 
         focus_window(self.hwnd)
         time.sleep(0.45)
@@ -97,8 +105,14 @@ class Session:
 
         old_fps = self._old_fps()
         walker = Walker(self.dic, self.engine,
-                        {**self.cfg, "window_title": self.title, "hwnd": self.hwnd},
+                        {**self.cfg, "window_title": self.title, "hwnd": self.hwnd, "log": self.log},
                         stop_event=self.stop)
+
+        img, panel = walker.frame()
+        if panel is None:
+            raise RuntimeError("没看到观测记录面板：请先在游戏里打开「概率说明 → 历史记录」页面")
+        walker.cat_pos = walker.locate_categories(img, panel)
+
         for cat in pools:
             if self.stop.is_set():
                 break

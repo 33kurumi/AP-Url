@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+runtime/
 *.egg-info/
 
 # 运行时产物（含个人数据，绝不入库）

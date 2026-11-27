@@ -149,20 +149,28 @@ python run.py state
 
 ### 双击启动（AP-Url.exe）
 
-项目根目录的 `AP-Url.exe` 只是一个**启动器**，130~190 KB（随图标大小浮动）—— 它做的事就是替你敲一遍 `pythonw run.py`：
+项目根目录的 `AP-Url.exe` 是个 **200 KB 的启动器**。它做的事就是替你敲一遍 `pythonw run.py`，但**跑起来的进程名也叫 `AP-Url.exe`**，不是任务管理器里那个 `pythonw.exe`：
 
-- 不打包 Python、不打包 Qt，界面和依赖全用你本机已经装好的那套
-- 无控制台窗口，找不到 Python 会弹窗告诉你缺什么
-- 启动时按顺序找解释器：`APURL_PYTHON` 环境变量 → 项目根 `python.txt`（写一行 pythonw.exe 全路径）→ `.venv\Scripts\pythonw.exe` → `%LOCALAPPDATA%\Programs\Python\Python3xx\` → `PATH`
-- 必须和 `run.py` 放在同一层，不然会提示找不到入口
+- 启动器本身：C# 编译的壳，无控制台，找不到东西会弹窗
+- `runtime\AP-Url.exe`：**`pythonw.exe` 的本体副本改了名**（99 KB → 换了图标资源后 287 KB）。进程名 = 映像文件名，只有换名字这一个办法
+- `runtime\` 同时带上 `python312.dll`（6.6 MB）、`python3.dll`、`vcruntime140*.dll`，整个目录 **7.1 MB**。这样 exe 的导入表由同目录直接命中，**不依赖系统 PATH、不依赖 Python 装在哪儿**，把项目整个搬到另一台装了同样 Python 的机器上也能跑
+- 找解释器的顺序：`runtime\AP-Url.exe` → `APURL_PYTHON` → `python.txt` → `.venv\Scripts\pythonw.exe` → `%LOCALAPPDATA%\Programs\Python\Python3xx\` → `PATH`。`runtime\` 不在时自动退化成用系统 `pythonw.exe`（进程名就变回去了）
+- 必须和 `run.py` 同一层
 
-重新编译（换图标 / 改提示文案后）：
+> 走过的弯路记一下：用 `python -m venv` 做 `runtime\AP-Url.exe` 是不行的 —— 3.12 起 venv 里的 `python.exe` 是**重定向器**，它会再拉起真正的 `pythonw.exe`，任务管理器里照样是 pythonw。必须是解释器**本体副本**。
+
+`runtime\` 是本机生成的，不进仓库。换机器 / 升级 Python 后重建：
 
 ```powershell
-.\build_launcher.ps1     # 用系统自带 csc，产物 130 KB
+.\make_runtime.ps1      # 探测已装 Python，复制副本 + dll + 生成 _pth + 打图标
+.\build_launcher.ps1    # 重编启动器（换图标才需要）
 ```
 
-源码是 `launcher.cs`。图标取 `assets\icon.ico`，体积随后随图标大小变（约 130 KB ~ 190 KB）。
+`_pth` 里带 `win32`、`win32\lib`、`Pythonwin` 三条，是因为 `_pth` 走的是隔离模式，`pywin32.pth` 不会自动执行；`run.py` 顶部那句 `import pywin32_bootstrap` 也是为这个补的，删了 `import win32api` 就会报错。
+
+> **为什么这 6.6 MB 省不掉**：`python312.dll` 是 CPython 的解释器本体（词法、字节码编译、求值循环、GC、内建 C 模块全在里面），exe 的导入表直接指向它，没有精简版可换。区别只在于「从项目目录加载」还是「从系统 Python 目录加载」——后者要**单机自用**才行，本仓库为了不绑 PATH / 不绑安装位置，选择了自带。对比本机同类工具：ALAS 带 `python37.dll` 3.58 MB（toolkit 共 1147 MB）、Auto-MAS 带 `python312.dll` 6.65 MB（共 448 MB）、March7th 用 PyInstaller 把它压进 14 MB 的 exe 里。想做到 MAA 那样 0.34 MB，只能不用 Python。
+
+源码是 `launcher.cs`。图标取 `assets\icon.ico`，exe 体积随图标大小在 130~210 KB 之间浮动。
 
 **换图标**：csc 只认「多尺寸 ico，且含 16/32/48 这些小尺寸 BMP 条目」。网上转换器、或 `Icon.save(sizes=[(256,256)])` 这种只有 256 一张的 ico，会直接编译失败。所以先把方图裁好，再用一行 PIL 打包：
 
@@ -172,6 +180,24 @@ python -c "from PIL import Image; Image.open('your.png').convert('RGBA').resize(
 ```
 
 现用图标是从游戏立绘裁出来的头部特写（原图取了中间 72% 的方形）。`assets\备用.ico` 是更早那版紫色星图，留着当备份。
+
+#### 图标到底会被谁显示（为什么以前是 Python 的）
+
+同一个软件图标在三个地方来自三个不同源头，改一处不会连带另两处：
+
+| 显示位置 | 数据来源 | 本项目怎么处理 |
+|---|---|---|
+| 任务管理器「应用 / 进程」页、Alt+Tab、任务栏 | 窗口的 `WM_SETICON`（谁拥有窗口就用谁的图标） | `gui.py` 里 `app.setWindowIcon` / `w.setWindowIcon` + `SetCurrentProcessExplicitAppUserModelID`，让任务栏把窗口归到自己名下而不是 `pythonw.exe` |
+| 任务管理器「详细信息」页、资源管理器 | exe 的 PE 资源（`RT_GROUP_ICON`） | `scripts\set_exe_icon.py` 把 `assets\icon.ico` 写进 `runtime\AP-Url.exe` |
+| 项目根的 `AP-Url.exe`（启动器） | csc 编译时 `/win32icon` 嵌进去 | `build_launcher.ps1` 自动带 |
+
+`runtime\AP-Url.exe` 是 `pythonw.exe` 的字节副本，所以「详细信息」那一列原来读到的还是 Python 的图标、`FileDescription` 也还是 "Python"。`scripts\set_exe_icon.py` 用 Win32 的 `BeginUpdateResource / UpdateResource / EndUpdateResource` 原地替换 `RT_ICON` + `RT_GROUP_ICON`（这正是不联网的 rcedit 干的事），`make_runtime.ps1` 每次重建 `runtime\` 后都会自动调它，换图标不用重新编译任何东西：
+
+```powershell
+.\make_runtime.ps1     # 复制解释器 + 生成 _pth + 替换图标
+```
+
+只有 exe 名字（`FileDescription` 之类的版本信息）还是 Python 的，那个字段在 `RT_VERSION` 里，结构和字符串表都得手工拼，成本高、日常看不到，没做。
 
 换完图标如果资源管理器还显示旧图，那是 **Windows 图标缓存**在作怪（`iconcache_16/32/48/256/768.db` 按尺寸分库存，列表视图和超大图标各读一条）。exe 本身没问题 —— 用 `PrivateExtractIcons` 从 exe 里直接抓 16/32/48/256，四个尺寸都是新图。清缓存：
 
@@ -318,13 +344,15 @@ data/
   state.json      导入进度
   report.html     分析页（运行时生成）
 assets/
-  icon.ico        exe 图标（换成你自己的要重新打包）
-  icon.png        图标源图
+  icon.ico        exe 图标（两个 exe 都用它：build_launcher.ps1 / make_runtime.ps1）
 scripts/
   fetch_avatars.py   抓角色头像
+  set_exe_icon.py    把 icon.ico 写进 runtime\AP-Url.exe 的 PE 资源
+runtime/          解释器改名副本 + dll（make_runtime.ps1 生成，不进 git，约 7 MB）
 run.py            免安装入口（启动器就是跑它）
 launcher.cs       启动器源码
 build_launcher.ps1  编译启动器
+make_runtime.ps1    生成 runtime\（进程名 + exe 图标都靠它）
 requirements.txt  依赖（读屏 + OCR + 界面一次装完）
 ```
 

@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget,
 )
@@ -27,12 +27,28 @@ from qfluentwidgets import (
 )
 
 from .models import POOL_CATEGORIES
+from .paths import asset
 from .session import Session
 
 VK_F8 = 0x77
 VK_F9 = 0x78
 GOLD = "#e8b552"
 MUTED = "#9a94b8"
+
+# 任务栏身份：窗口其实是 pythonw.exe 创建的，不设这个的话
+# 任务栏和 alt-tab 都会画 pythonw.exe 的 Python 图标，而不是我们的。
+APP_ID = "SunYu.APUrl.GachaCollector"
+ICON_REL = "assets/icon.ico"
+
+
+def _set_taskbar_identity() -> None:
+    """让 shell 把本进程当成独立应用（而不是"一个 pythonw 窗口"）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
 
 
 class CollectWorker(QThread):
@@ -73,6 +89,8 @@ class HomePage(QWidget):
         super().__init__()
         self.setObjectName("homePage")
         self.w = window
+        self._log_fh = None
+        self._log_path = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(30, 22, 30, 22)
@@ -178,6 +196,29 @@ class HomePage(QWidget):
     def append_log(self, text: str):
         self.logbox.appendPlainText(text)
         self.logbox.verticalScrollBar().setValue(self.logbox.verticalScrollBar().maximum())
+        if self._log_fh is not None:
+            try:
+                self._log_fh.write(text + "\n")
+                self._log_fh.flush()
+            except Exception:
+                pass
+
+    def open_log(self, path):
+        """采集日志同时写文件：界面被隐藏或进程被强杀时还能翻记录。"""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_fh = open(path, "a", encoding="utf-8")
+            self._log_path = path
+        except Exception:
+            self._log_fh = None
+
+    def close_log(self):
+        try:
+            if self._log_fh is not None:
+                self._log_fh.close()
+        except Exception:
+            pass
+        self._log_fh = None
 
 
 class LimitedDialog(MessageBoxBase):
@@ -300,6 +341,7 @@ class MainWindow(FluentWindow):
             self.setMicaEffectEnabled(True)
         except Exception:
             pass
+        self._init_tray()
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_keys)
@@ -311,6 +353,32 @@ class MainWindow(FluentWindow):
             pass
 
     # ---------- 采集控制 ----------
+    def _init_tray(self):
+        """托盘图标：采集时窗口最小化了，这是「找到它 / 停掉它 / 退掉它」的入口。"""
+        from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+        try:
+            self.tray = QSystemTrayIcon(self)
+            icon = QIcon(str(asset(ICON_REL)))
+            if not icon.isNull():
+                self.tray.setIcon(icon)
+            menu = QMenu()
+            menu.addAction("显示界面", lambda: self._show_back())
+            menu.addAction("停止采集 (F9)", lambda: self.stop_collect())
+            menu.addSeparator()
+            menu.addAction("退出", lambda: self._quit_app())
+            self.tray.setContextMenu(menu)
+            self.tray.setToolTip("蓝色星原 · 观测记录采集")
+            self.tray.activated.connect(
+                lambda reason: self._show_back() if reason == QSystemTrayIcon.Trigger else None
+            )
+            self.tray.show()
+        except Exception:
+            self.tray = None
+
+    def _quit_app(self):
+        self.close()
+
     def start_collect(self):
         pools = self.home.selected_pools()
         if not pools:
@@ -320,13 +388,21 @@ class MainWindow(FluentWindow):
         self.worker.logSignal.connect(self.home.append_log)
         self.worker.okSignal.connect(self._on_ok)
         self.worker.errSignal.connect(self._on_err)
+        self.worker.finished.connect(self._on_worker_finished)
         self.home.btn.setText("采集中…　F9 结束")
         self.home.bar.setVisible(True)
         self.home.bar.start()
         self.home.append_log("—— 开始 ——")
-        self.hide()
-        QTimer.singleShot(150, self.worker.start)
+        try:
+            from datetime import datetime
 
+            self.home.open_log(Path(self.data_dir) / "debug"
+                               / f"session-{datetime.now():%Y%m%d-%H%M%S}.log")
+        except Exception:
+            pass
+        # 最小化而不是彻底隐藏：任务栏留个入口，找不到进程时也能点回来
+        self.showMinimized()
+        QTimer.singleShot(150, self.worker.start)
     def _cfg_with_ui(self) -> dict:
         """把界面上的两个节奏参数合并进配置。"""
         return {
@@ -336,11 +412,14 @@ class MainWindow(FluentWindow):
         }
 
     def stop_collect(self):
-        if self.worker:
+        if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self.home.append_log("收到 F9，正在收尾…")
+            self.home.append_log("收到 F9，正在收尾（等当前这页 OCR 完，最多几秒）…")
+            self._show_back()          # 先把界面拉回来，别让人以为它卡死
+            self._toast("已停止，正在收尾…")
 
     def _show_back(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
         self.showNormal()
         self.raise_()
         self.activateWindow()
@@ -355,6 +434,7 @@ class MainWindow(FluentWindow):
         self._reset_ui()
         self._show_back()
         self.home.append_log("—— 结束 ——")
+        self.home.close_log()
         self.render_report(silent=True)
         from .store import Store
         st = Store(self.data_dir).load_state(self.uid)
@@ -366,7 +446,17 @@ class MainWindow(FluentWindow):
         self._reset_ui()
         self._show_back()
         self.home.append_log(msg)
+        self.home.close_log()
         self._toast(msg, error=True)
+
+    def _on_worker_finished(self):
+        """兜底：不管从哪条路径退出，界面都要回来。"""
+        self._reset_ui()
+        self._show_back()
+        try:
+            self.home.close_log()
+        except Exception:
+            pass
 
     def _reset_ui(self):
         self.home.btn.setText("再采一次　F8")
@@ -454,16 +544,33 @@ class MainWindow(FluentWindow):
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self.worker.wait(1500)
+            if not self.worker.wait(2000):     # 等不到就强杀，别留个关不掉的进程
+                self.worker.terminate()
+                self.worker.wait(800)
+        try:
+            self.home.close_log()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "tray", None):
+                self.tray.hide()
+        except Exception:
+            pass
         super().closeEvent(event)
 
 
 def run(data_dir: Path, cfg: dict | None = None):
+    _set_taskbar_identity()
     app = QApplication(sys.argv)
     app.setFont(QFont("Microsoft YaHei UI", 10))
+    icon = QIcon(str(asset(ICON_REL)))
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     setTheme(Theme.DARK)
     setThemeColor(QColor(GOLD))
 
     w = MainWindow(Path(data_dir), cfg or {})
+    if not icon.isNull():
+        w.setWindowIcon(icon)
     w.show()
     sys.exit(app.exec())

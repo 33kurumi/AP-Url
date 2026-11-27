@@ -119,6 +119,40 @@ internal static class Launcher
         return null;
     }
 
+    // runtime\AP-Url.exe 是 pythonw.exe 的本体副本（不是 venv 的重定向器），
+    // 靠同目录的 python312._pth 指回已装的库。进程名因此就是 "AP-Url.exe"，
+    // 而不是任务管理器里那个 pythonw.exe。由 make_runtime.ps1 生成。
+    private static string FromRuntime(string dir)
+    {
+        string p = Path.Combine(dir, Path.Combine("runtime", "AP-Url.exe"));
+        return File.Exists(p) ? p : null;
+    }
+
+    // dll 的兜底：正常情况下 runtime\ 里自带 python3XX.dll 和 vcruntime140*.dll，
+    // 加载器从 exe 目录直接命中，这段什么都不用做。只有 runtime\ 里的 dll 被删掉
+    // 时，才靠 _pth 第一行（"<python home>\Lib"）反推出安装目录、插进子进程 PATH，
+    // 让它退回"引用系统 Python"的模式，而不是一声不响地退出。
+    private static string HomeFromPth(string dir)
+    {
+        try
+        {
+            string rt = Path.Combine(dir, "runtime");
+            if (!Directory.Exists(rt)) return null;
+            string[] pths = Directory.GetFiles(rt, "python3*._pth");
+            if (pths.Length == 0) return null;
+            foreach (string raw in File.ReadAllLines(pths[0]))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == '#') continue;
+                string d = Path.GetDirectoryName(line);   // ...\Lib -> ...
+                if (d != null && Directory.Exists(d)) return d;
+                return null;
+            }
+        }
+        catch { }
+        return null;
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -132,7 +166,8 @@ internal static class Launcher
             return 2;
         }
 
-        string python = ToWindowless(Pick(Environment.GetEnvironmentVariable("APURL_PYTHON")));
+        string python = FromRuntime(dir);
+        if (python == null) python = ToWindowless(Pick(Environment.GetEnvironmentVariable("APURL_PYTHON")));
         if (python == null) python = ToWindowless(FromTxt(dir));
         if (python == null) python = ToWindowless(FromLocalVenv(dir));
         if (python == null) python = FromInstallDirs();
@@ -158,6 +193,15 @@ internal static class Launcher
             psi.WorkingDirectory = dir;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+
+            string home = HomeFromPth(dir);
+            if (home != null)
+            {
+                string old = psi.EnvironmentVariables["PATH"];
+                psi.EnvironmentVariables["PATH"] =
+                    (old == null || old.Length == 0) ? home : home + ";" + old;
+            }
+
             Process.Start(psi);
             return 0;
         }

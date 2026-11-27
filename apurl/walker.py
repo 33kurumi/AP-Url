@@ -37,6 +37,8 @@ class Walker:
         self.stable_ratio = float(cfg.get("stable_ratio", 0.8))
         self.rect: tuple[int, int, int, int] | None = None
         self.debug_dir = Path(cfg["debug_dir"]) if cfg.get("debug_dir") else None
+        self.log = cfg.get("log") or (lambda _s: None)
+        self.cat_pos: dict[str, float] = {}   # 菜单名 → 面板内 y 比例（OCR 实测）
 
     # ---------- 基础动作 ----------
     def _rect(self):
@@ -90,6 +92,47 @@ class Walker:
         v = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 2]
         return float(np.percentile(v, 92))
 
+    # ---------- 前台 / 菜单定位 ----------
+    def ensure_foreground(self) -> None:
+        """模拟点击只能落到前台窗口；不在前台就先抢回来，否则会点到你自己正在看的窗口。"""
+        from .capture import focus_window, is_foreground
+
+        hwnd = int(self.cfg.get("hwnd") or 0)
+        if not hwnd:
+            return
+        if not is_foreground(hwnd):
+            focus_window(hwnd)
+            time.sleep(0.25)
+
+    def locate_categories(self, img=None, panel=None) -> dict[str, float]:
+        """OCR 左侧菜单，得到「分类名 → 面板内 y」，别再靠 index*dy 硬算。
+
+        菜单项顺序/间距一旦和代码假设不一致，硬算会点到隔壁池，
+        表现为「明明有记录却 panel_not_found」。
+        """
+        if img is None or panel is None:
+            img, panel = self.frame()
+        if panel is None:
+            return {}
+        px, py, pw, ph = panel
+        crop = img[py:py + ph, px:px + int(pw * 0.22)]
+        try:
+            items = self.engine.run(crop)
+        except Exception:
+            return {}
+        out: dict[str, float] = {}
+        for (_x0, y0, _x1, y1), text, _score in items:
+            t = str(text).replace(" ", "").replace("：", "").replace(":", "")
+            for cat in POOL_CATEGORIES:
+                if cat in t or (len(t) >= 2 and t in cat):
+                    out.setdefault(cat, ((y0 + y1) / 2) / ph)
+                    break
+        if out:
+            self.log("  菜单识别：" + "　".join(f"{k}@{v:.3f}" for k, v in out.items()))
+        else:
+            self.log("  菜单没识别出来，按默认间距点")
+        return out
+
     # ---------- 单个池 ----------
     def scan_pool(self, category: str, old_fps: list[str], dry_run: bool = False):
         """扫一个池，返回 (rows, full_scan, stop_reason)。"""
@@ -97,31 +140,35 @@ class Walker:
         full_scan = False
         reason = "max_pages"
 
-        idx = POOL_CATEGORIES.index(category)
-        y_rel = self.geom["sidebar_y0"] + idx * self.geom["sidebar_dy"]
-
         img, panel = self.frame()
         if panel is None:
             return rows, False, "panel_not_found"
+
         if not dry_run:
+            idx = POOL_CATEGORIES.index(category) if category in POOL_CATEGORIES else 0
+            y_rel = self.cat_pos.get(
+                category,
+                self.geom["sidebar_y0"] + idx * self.geom["sidebar_dy"],
+            )
+            self.ensure_foreground()
             self.click_rel(panel, self.geom["sidebar_x"], y_rel)
             time.sleep(self.switch_delay)
+            img, panel = self.frame()
+            if panel is None:
+                self.log(f"  {category}：切过去没看到面板（菜单 y={y_rel:.3f}）")
+                return rows, False, "panel_not_found"
 
         prev_fp: list[str] | None = None
-        for p in range(1, self.max_pages + 1):
+        retried = False
+        p = 0
+        while p < self.max_pages:
+            p += 1
             if self.stop_event is not None and self.stop_event.is_set():
                 reason = "user_stop"
                 break
-            img, panel = self.frame()
-            if panel is None:
-                time.sleep(0.5)
-                img, panel = self.frame()
-                if panel is None:
-                    reason = "panel_not_found"
-                    break
 
-            page, meta = parse_page(img, self.engine, self.dic, page_no=p,
-                                    hint_category=category, debug_dir=self.debug_dir)
+            page, _meta = parse_page(img, self.engine, self.dic, page_no=p,
+                                     hint_category=category, debug_dir=self.debug_dir)
             if page.empty:
                 reason = "empty"
                 break
@@ -130,27 +177,41 @@ class Walker:
                 break
 
             fp = [r.fingerprint for r in page.rows]
-            # 1) 翻到最后一页后再点右箭头，画面不动 → 指纹重复
+            # 1) 和上一页一样：多半是第一次点击被系统吃掉（用来激活窗口），补点一次
             if prev_fp is not None and _similar(prev_fp, fp) >= self.stable_ratio:
+                if not retried and not dry_run:
+                    retried = True
+                    self.log("  这一页和上一页完全一样，补点一次右箭头")
+                    self.ensure_foreground()
+                    self.click_rel(panel, *self.geom["next_btn"])
+                    time.sleep(self.page_delay + 0.25)
+                    p -= 1
+                    img, panel = self.frame()
+                    if panel is None:
+                        reason = "panel_not_found"
+                        break
+                    continue
                 full_scan = True
                 reason = "page_repeat"
                 break
             # 2) 命中旧记录头部 → 到重叠边界
             if old_fps and _similar(old_fps[:len(fp)], fp) >= self.stable_ratio:
                 reason = "overlap"
-                # 这一页仍然并入（不足一页的新记录会出现在这里）
-                rows.extend(page.rows)
+                rows.extend(page.rows)      # 这一页仍并入（不足一页的新记录在这里）
                 break
 
             rows.extend(page.rows)
             prev_fp = fp
+            retried = False
 
             if p >= self.max_pages:
                 break
 
             # 3) 箭头已置灰就不用点了
             score = self.arrow_score(img, panel, *self.geom["next_btn"])
-            if score < float(self.cfg.get("arrow_min_score", 150)):
+            thr = float(self.cfg.get("arrow_min_score", 150))
+            self.log(f"  第 {p} 页 · 箭头亮度 {score:.0f}（阈值 {thr:.0f}）")
+            if score < thr:
                 full_scan = True
                 reason = "arrow_disabled"
                 break
@@ -158,19 +219,26 @@ class Walker:
             if dry_run:
                 reason = "dry_run"
                 break
+            self.ensure_foreground()
             self.click_rel(panel, *self.geom["next_btn"])
             time.sleep(self.page_delay)
-        else:
-            full_scan = True
+            img, panel = self.frame()
+            if panel is None:
+                reason = "panel_not_found"
+                break
 
-        if reason in ("max_pages", "overlap", "page_repeat"):
-            full_scan = full_scan or reason == "page_repeat"
+        if full_scan and reason == "max_pages":
+            full_scan = True
         return rows, full_scan, reason
 
     # ---------- 全部池 ----------
     def scan_all(self, old_by_pool: dict[str, list[str]], pools: list[str] | None = None,
                  dry_run: bool = False):
         pools = pools or POOL_CATEGORIES
+        img, panel = self.frame()
+        if panel is None:
+            raise RuntimeError("没看到观测记录面板：请先在游戏里打开「概率说明 → 历史记录」页面")
+        self.cat_pos = self.locate_categories(img, panel)
         result: dict[str, list[Record]] = {}
         full: set[str] = set()
         reasons: dict[str, str] = {}

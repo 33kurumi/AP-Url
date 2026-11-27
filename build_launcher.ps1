@@ -37,6 +37,7 @@ if (Test-Path -LiteralPath $iconRel) {
 # ---- compile ----
 $cscArgs = New-Object 'System.Collections.Generic.List[string]'
 $cscArgs.Add('/nologo')
+$cscArgs.Add('/codepage:65001')     # launcher.cs is UTF-8 without BOM; csc would read it as GBK otherwise
 $cscArgs.Add('/target:winexe')
 $cscArgs.Add('/optimize+')
 $cscArgs.Add('/out:AP-Url.exe')
