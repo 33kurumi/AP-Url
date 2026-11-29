@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 import cv2
@@ -17,6 +18,22 @@ STAR_RE = re.compile(r"\(\s*([0-9])\s*星\s*\)")
 TIME_RE = re.compile(r"(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*(\d{1,2}):(\d{2})")
 TIME_COMPACT = re.compile(r"(20\d{2})(\d{2})(\d{2})(\d{2}):(\d{2})")
 UID_RE = re.compile(r"UID[:：]?(\d{6,})", re.I)
+PAGE_RE = re.compile(r"^(\d{1,3})/(\d{1,3})$")
+
+
+def page_position(items, panel_w: int, panel_h: int) -> tuple[int, int] | None:
+    """只在底部页码区域匹配，防止把日期或说明文字当页码。"""
+    tokens = []
+    for (x0, y0, x1, y1), text, _ in items:
+        if 0.50 < (x0 + x1) / 2 / panel_w < 0.64 and y0 > panel_h * 0.77:
+            tokens.append((x0, text.translate(FULL2HALF).replace(" ", "")))
+    text = "".join(t for _, t in sorted(tokens))
+    m = PAGE_RE.fullmatch(text)
+    if m:
+        current, total = map(int, m.groups())
+        if 1 <= current <= total:
+            return current, total
+    return None
 
 
 def read_uid(img: np.ndarray, engine: OcrEngine) -> str:
@@ -92,7 +109,22 @@ def parse_page(
     px, py, pw, ph = panel
     panel_img = img[py:py + ph, px:px + pw]
 
-    items = engine.run(panel_img)
+    # 只识别表格和底部页码，排除菜单和很长的说明文字。
+    x0, x1 = int(pw * 0.18), int(pw * 0.96)
+    y0, y1 = int(ph * 0.27), int(ph * 0.91)
+    started = time.perf_counter()
+    items = [((a + x0, b + y0, c + x0, d + y0), text, score)
+             for (a, b, c, d), text, score in engine.run(panel_img[y0:y1, x0:x1])]
+    meta["ocr_seconds"] = time.perf_counter() - started
+    position = page_position(items, pw, ph)
+    if position is None and hasattr(engine, "read_line"):
+        # 大字号当前页与小字号总页数分别识别，避免斜线被读成 i 或直接漏掉。
+        current = engine.read_line(panel_img[int(ph * .795):int(ph * .865), int(pw * .525):int(pw * .567)])
+        total = engine.read_line(panel_img[int(ph * .825):int(ph * .875), int(pw * .573):int(pw * .605)])
+        text = f"{current}/{total}".translate(FULL2HALF).replace(" ", "")
+        position = page_position([((pw * .54, ph * .80, pw * .595, ph * .87), text, 1)], pw, ph)
+    meta["ocr_seconds"] = time.perf_counter() - started
+    meta["page_position"] = position
     meta["items"] = len(items)
     texts = [t for _, t, _ in items]
     if any("暂无记录" in t for t in texts):
@@ -102,7 +134,7 @@ def parse_page(
     cols, header_y = detect_header(items, pw)
     if cols is None:
         cols = list(FALLBACK_COLS)
-        header_y = ph * 0.14
+        header_y = ph * 0.27
         meta["header_fallback"] = True
 
     rows = group_rows(items, pw, cols, header_y)
@@ -115,6 +147,7 @@ def parse_page(
         name, stars = split_stars(name_raw)
         if stars == 0:
             stars = guess_stars_by_color(row_bg_color(panel_img, row["bbox"]))
+        missing_stars = stars == 0
         if stars == 0:
             stars = 3   # 兜底，并在 suspect 里标出来
 
@@ -130,7 +163,7 @@ def parse_page(
                 break
         category = category or dic.fix_category(hint_category)
 
-        suspect = name_suspect or not time_fixed or stars == 0
+        suspect = name_suspect or not time_fixed or missing_stars
         out.append(Record(
             pool_category=category,
             time=time_fixed,
@@ -138,7 +171,7 @@ def parse_page(
             type=type_raw.strip(),
             stars=stars,
             pool_name=pool_fixed,
-            page=page_no,
+            page=position[0] if position else page_no,
             row=idx,
             raw_name=name_raw.strip(),
             suspect=suspect,
@@ -149,4 +182,5 @@ def parse_page(
         cv2.imwrite(str(debug_dir / f"panel_p{page_no}.png"), panel_img)
         meta["debug_panel"] = str(debug_dir / f"panel_p{page_no}.png")
 
-    return Page(page_no=page_no, rows=out), meta
+    return Page(page_no=position[0] if position else page_no, rows=out,
+                total_pages=position[1] if position else None), meta

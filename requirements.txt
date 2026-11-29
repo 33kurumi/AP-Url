@@ -10,6 +10,7 @@ Pillow>=10.0
 
 # --- Windows 抓窗口 / 截图 / 点击 ---
 mss>=9.0
+dxcam>=0.3.0,<0.4; sys_platform == "win32"
 pyautogui>=0.9.54
 PyYAML>=6.0
 pywin32>=306; sys_platform == "win32"

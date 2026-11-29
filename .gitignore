@@ -25,3 +25,23 @@ data/avatars/
 
 # 限定角色名单属于个人设置
 data/banners.json
+data/backups/
+data/characters.local.json
+data/characters.wiki.json
+data/ui_preferences.json
+data/window-state.json
+data/window-state.tmp
+data/resources/
+data/public-resources-*.zip
+
+# 作者个人操作指南及本机解释器路径
+docs/operation-guide.local.md
+python.txt
+
+# 依赖下载缓存和工具打包产物（public-data/*.zip 必须保留跟踪）
+wheelhouse/
+.pip-cache/
+build/
+dist/
+release-artifacts/
+*.spec

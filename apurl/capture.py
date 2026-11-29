@@ -51,12 +51,14 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     rect = wintypes.RECT()
     try:
         DWMWA_EXTENDED_FRAME_BOUNDS = 9
-        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        status = ctypes.windll.dwmapi.DwmGetWindowAttribute(
             wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS,
             ctypes.byref(rect), ctypes.sizeof(rect),
         )
         x, y = rect.left, rect.top
         w, h = rect.right - rect.left, rect.bottom - rect.top
+        if status != 0 or w <= 0 or h <= 0:
+            raise OSError("DWM 未返回有效窗口边界")
     except Exception:
         l, t, r, b = win32gui.GetClientRect(hwnd)
         x, y = win32gui.ClientToScreen(hwnd, (l, t))
@@ -78,6 +80,11 @@ def exe_of_pid(pid: int) -> str:
     """进程的 exe 全路径（拿不到就返回空串）。"""
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                             wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
     h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not h:
         return ""
@@ -149,7 +156,8 @@ def focus_window(hwnd: int) -> bool:
     try:
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        if win32gui.SetForegroundWindow(hwnd):
+        win32gui.SetForegroundWindow(hwnd)
+        if win32gui.GetForegroundWindow() == hwnd:
             return True
     except Exception:
         pass
@@ -172,39 +180,33 @@ def focus_window(hwnd: int) -> bool:
 
 
 def _token_elevated(hproc) -> bool:
-    TOKEN_QUERY = 0x0008
-    TOKEN_ELEVATION = 20
-    advapi = ctypes.windll.advapi32
-    k32 = ctypes.windll.kernel32
-    h = ctypes.c_void_p()
-    if not advapi.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(h)):
-        return False
+    # pywin32 正确处理 64 位 HANDLE，尤其是 GetCurrentProcess 的 (HANDLE)-1。
+    # 不把查询失败当成“非管理员”，否则管理员进程也可能被误报。
+    import win32security
+
+    token = win32security.OpenProcessToken(hproc, 0x0008)
     try:
-        val = ctypes.c_ulong(0)
-        size = ctypes.c_ulong(0)
-        ok = advapi.GetTokenInformation(h, TOKEN_ELEVATION, ctypes.byref(val),
-                                        ctypes.sizeof(val), ctypes.byref(size))
-        return bool(ok and val.value)
+        return bool(win32security.GetTokenInformation(token, win32security.TokenElevation))
     finally:
-        k32.CloseHandle(h)
+        token.Close()
 
 
 def process_elevated(pid: int) -> bool:
     """目标进程是否管理员权限。"""
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    if not h:
-        return False
+    import win32api
+
+    h = win32api.OpenProcess(0x1000, False, int(pid))
     try:
         return _token_elevated(h)
     finally:
-        k32.CloseHandle(h)
+        h.Close()
 
 
 def self_elevated() -> bool:
     """本进程是否管理员权限。"""
-    return _token_elevated(ctypes.windll.kernel32.GetCurrentProcess())
+    import win32api
+
+    return _token_elevated(win32api.GetCurrentProcess())
 
 
 def is_foreground(hwnd: int) -> bool:
@@ -215,6 +217,21 @@ def is_foreground(hwnd: int) -> bool:
         return win32gui.GetForegroundWindow() == int(hwnd)
     except Exception:
         return False
+
+
+def require_input_access(hwnd: int) -> None:
+    """截图权限不等于输入权限，自动模式在点击前明确报告权限不匹配。"""
+    import win32process
+
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    try:
+        blocked = process_elevated(pid) and not self_elevated()
+    except Exception as exc:
+        raise RuntimeError(f"无法读取输入权限状态：{exc}。请重新启动工具。") from exc
+    if blocked:
+        raise RuntimeError("游戏以管理员权限运行，当前工具无法发送点击。"
+                           "请退出工具，右键 AP-Url.exe 选择「以管理员身份运行」，"
+                           "或使用手动切页模式。")
 
 
 def is_fullscreen(hwnd: int) -> bool:
@@ -238,23 +255,21 @@ def frame_is_black(img: np.ndarray, threshold: float = 8.0) -> bool:
 
 
 def grab(region: tuple[int, int, int, int] | None = None) -> np.ndarray:
-    """截屏，返回 BGR。region=(x,y,w,h)，None 表示全屏。"""
-    import mss
+    """截屏返回 BGR，优先 DirectX，兼容全屏；资源在每个采集线程内复用。"""
+    from .screen import grab as capture_frame
 
-    with mss.mss() as sct:
-        if region is None:
-            mon = sct.monitors[1]
-            region = (mon["left"], mon["top"], mon["width"], mon["height"])
-        x, y, w, h = (int(v) for v in region)
-        raw = np.array(sct.grab({"left": x, "top": y, "width": w, "height": h}))
-    return raw[:, :, :3].copy()   # BGRA → BGR
+    return capture_frame(region)
 
 
 def click(x: int, y: int, delay: float = 0.0):
     import pyautogui
 
-    pyautogui.moveTo(x, y, duration=0.12)
-    time.sleep(0.05)
-    pyautogui.click()
+    pyautogui.moveTo(x, y, duration=0.05, _pause=False)
+    # 保持按下跨过数个游戏帧，避免同一帧内的按下/抬起被游戏轮询漏掉。
+    pyautogui.mouseDown(_pause=False)
+    try:
+        time.sleep(0.06)
+    finally:
+        pyautogui.mouseUp(_pause=False)
     if delay:
         time.sleep(delay)

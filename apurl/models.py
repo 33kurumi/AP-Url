@@ -19,6 +19,7 @@ class Record:
     row: int = 0                # 页内行号（1 起）
     raw_name: str = ""          # OCR 原始文本，便于排查
     suspect: bool = False       # 词典有疑问，建议人工复核
+    source: str = "ocr"
 
     @property
     def fingerprint(self) -> str:

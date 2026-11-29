@@ -52,8 +52,9 @@ New-Item -ItemType Directory -Path 'runtime' -Force | Out-Null
 Copy-Item (Join-Path $home2 'pythonw.exe') 'runtime\AP-Url.exe' -Force
 
 # Carry the DLLs too (~6.8 MB total). The exe imports python3XX.dll by name,
-# so with a copy sitting next to it the launcher no longer depends on PATH,
-# on the Python install staying put, or on the System32 VC runtime.
+# so with a copy sitting next to it DLL lookup does not depend on PATH.
+# Stdlib and site-packages still use absolute paths in _pth below: this is
+# a machine-specific runtime, not a portable Python distribution.
 Get-ChildItem (Join-Path $home2 'python3*.dll') | ForEach-Object {
     Copy-Item $_.FullName ('runtime\' + $_.Name) -Force
 }

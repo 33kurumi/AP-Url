@@ -1,0 +1,11 @@
+{
+  "schema": "apurl-resource-update",
+  "schema_version": 1,
+  "version": "2026-11-29T18:59:28+08:00",
+  "file": "resources-ac4ec56b4377d909e9d9.zip",
+  "sha256": "ac4ec56b4377d909e9d98381eaf0aea50c4401c7240924ca6f53410844ccfa11",
+  "size": 1719020,
+  "characters": 24,
+  "images": 24,
+  "files": 27
+}

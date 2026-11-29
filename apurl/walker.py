@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .capture import click, find_window, grab
+from .capture import click, find_hwnd, find_hwnd_by_exe, grab
 from .dicts import Dictionary
 from .layout import find_panel
 from .models import POOL_CATEGORIES, Record
@@ -34,7 +34,6 @@ class Walker:
         self.page_delay = float(cfg.get("page_delay", 1.1))
         self.switch_delay = float(cfg.get("switch_delay", 1.3))
         self.max_pages = int(cfg.get("max_pages", 30))
-        self.stable_ratio = float(cfg.get("stable_ratio", 0.8))
         self.rect: tuple[int, int, int, int] | None = None
         self.debug_dir = Path(cfg["debug_dir"]) if cfg.get("debug_dir") else None
         self.log = cfg.get("log") or (lambda _s: None)
@@ -42,21 +41,34 @@ class Walker:
 
     # ---------- 基础动作 ----------
     def _rect(self):
+        hwnd = self.cfg.get("hwnd")
+        if hwnd:
+            from .capture import window_rect
+
+            self.rect = window_rect(int(hwnd))
         if self.rect is None:
-            hwnd = self.cfg.get("hwnd")
+            hwnd = find_hwnd_by_exe(self.cfg.get("process_name") or "AzurPromilia.exe") or find_hwnd(self.window_title)
             if hwnd:
                 from .capture import window_rect
 
-                self.rect = window_rect(int(hwnd)) or None
-            if self.rect is None:
-                self.rect = find_window(self.window_title)
+                self.cfg["hwnd"] = hwnd
+                self.rect = window_rect(hwnd)
             if self.rect is None:
                 raise RuntimeError(f"找不到窗口：{self.window_title}（请把游戏窗口打开并取消最小化）")
         return self.rect
 
     def frame(self) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
-        img = grab(self._rect())
-        return img, find_panel(img)
+        # 切池/翻页期间可能短暂没有面板，不能凭一张过渡帧结束整个池。
+        deadline = time.monotonic() + float(self.cfg.get("panel_timeout", 2.0))
+        while True:
+            img = grab(self._rect())
+            panel = find_panel(img)
+            if panel is not None or time.monotonic() >= deadline:
+                return img, panel
+            if self.stop_event is not None and self.stop_event.wait(0.1):
+                return img, panel
+            if self.stop_event is None:
+                time.sleep(0.1)
 
     def detect_uid(self) -> str:
         """截一帧读左下角 UID；读不到返回空串。"""
@@ -74,6 +86,8 @@ class Walker:
         return int(x + px + x_rel * pw), int(y + py + y_rel * ph)
 
     def click_rel(self, panel, x_rel: float, y_rel: float):
+        if self.stop_event is not None and self.stop_event.is_set():
+            return
         sx, sy = self._to_screen(panel, x_rel, y_rel)
         click(sx, sy)
 
@@ -95,14 +109,19 @@ class Walker:
     # ---------- 前台 / 菜单定位 ----------
     def ensure_foreground(self) -> None:
         """模拟点击只能落到前台窗口；不在前台就先抢回来，否则会点到你自己正在看的窗口。"""
-        from .capture import focus_window, is_foreground
+        from .capture import focus_window, is_foreground, require_input_access
 
+        if self.stop_event is not None and self.stop_event.is_set():
+            return
         hwnd = int(self.cfg.get("hwnd") or 0)
         if not hwnd:
             return
+        require_input_access(hwnd)
         if not is_foreground(hwnd):
             focus_window(hwnd)
             time.sleep(0.25)
+        if not is_foreground(hwnd):
+            raise RuntimeError("无法把游戏切到前台，已停止点击。请切回游戏后重新采集。")
 
     def locate_categories(self, img=None, panel=None) -> dict[str, float]:
         """OCR 左侧菜单，得到「分类名 → 面板内 y」，别再靠 index*dy 硬算。
@@ -159,7 +178,11 @@ class Walker:
                 return rows, False, "panel_not_found"
 
         prev_fp: list[str] | None = None
+        prev_position = None
         retried = False
+        visited = set()
+        expected_total = None
+        complete_rows = True
         p = 0
         while p < self.max_pages:
             p += 1
@@ -167,8 +190,11 @@ class Walker:
                 reason = "user_stop"
                 break
 
-            page, _meta = parse_page(img, self.engine, self.dic, page_no=p,
-                                     hint_category=category, debug_dir=self.debug_dir)
+            page, meta = parse_page(img, self.engine, self.dic, page_no=p,
+                                   hint_category=category, debug_dir=self.debug_dir, panel=panel)
+            if self.cfg.get('trace_path'):
+                from .runlog import trace_page
+                trace_page(self.cfg['trace_path'], category, page, meta)
             if page.empty:
                 reason = "empty"
                 break
@@ -176,9 +202,19 @@ class Walker:
                 reason = "no_rows"
                 break
 
+            actual = {r.pool_category for r in page.rows if r.pool_category}
+            if actual and actual != {category}:
+                self.log(f"  分类未切换：期望 {category}，实际 {'、'.join(sorted(actual))}")
+                reason = "category_not_changed"
+                break
+
+            position = meta.get("page_position")
+            self.log(f"  页码 {position or '未读到'} · {len(page.rows)} 行 · OCR {meta.get('ocr_seconds', 0):.2f}s")
+
             fp = [r.fingerprint for r in page.rows]
             # 1) 和上一页一样：多半是第一次点击被系统吃掉（用来激活窗口），补点一次
-            if prev_fp is not None and _similar(prev_fp, fp) >= self.stable_ratio:
+            unchanged = position == prev_position if position and prev_position else prev_fp == fp
+            if prev_fp is not None and unchanged:
                 if not retried and not dry_run:
                     retried = True
                     self.log("  这一页和上一页完全一样，补点一次右箭头")
@@ -191,18 +227,35 @@ class Walker:
                         reason = "panel_not_found"
                         break
                     continue
-                full_scan = True
-                reason = "page_repeat"
+                # 没翻动也可能是点击被拦截，不能宣称扫完。
+                reason = "page_not_changed"
                 break
             # 2) 命中旧记录头部 → 到重叠边界
-            if old_fps and _similar(old_fps[:len(fp)], fp) >= self.stable_ratio:
+            if old_fps[:len(fp)] == fp:
                 reason = "overlap"
                 rows.extend(page.rows)      # 这一页仍并入（不足一页的新记录在这里）
                 break
 
             rows.extend(page.rows)
+            if position:
+                visited.add(position[0])
+                expected_total = position[1] if expected_total is None else expected_total
+                complete_rows = complete_rows and (len(page.rows) == 5 if position[0] < position[1] else 1 <= len(page.rows) <= 5)
+            else:
+                complete_rows = False
+            complete_rows = complete_rows and all(r.time for r in page.rows)
             prev_fp = fp
+            prev_position = position
             retried = False
+
+            if self.stop_event is not None and self.stop_event.is_set():
+                reason = "user_stop"
+                break
+
+            if position and position[0] == position[1]:
+                full_scan = complete_rows and expected_total == position[1] and visited == set(range(1, position[1] + 1))
+                reason = "last_page"
+                break
 
             if p >= self.max_pages:
                 break
@@ -211,8 +264,8 @@ class Walker:
             score = self.arrow_score(img, panel, *self.geom["next_btn"])
             thr = float(self.cfg.get("arrow_min_score", 150))
             self.log(f"  第 {p} 页 · 箭头亮度 {score:.0f}（阈值 {thr:.0f}）")
-            if score < thr:
-                full_scan = True
+            if not position and score < thr:
+                full_scan = False  # 没有可靠页码，不能用亮度触发覆盖旧数据。
                 reason = "arrow_disabled"
                 break
 

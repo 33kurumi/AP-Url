@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
-from collections import OrderedDict
+from collections import OrderedDict, Counter
+from datetime import date, timedelta
 from pathlib import Path
 
 TEMPLATE = Path(__file__).resolve().parent / "templates" / "report.html"
 
-from .banners import clean, load as load_banners
+from .banners import clean, load as load_banners, load_policy, classify_event
 
 # 每金抽数 → 评级。阈值参考保底 80 抽。
 GRADES = [
@@ -26,18 +27,22 @@ def _grade(avg_pity: float) -> tuple[str, str]:
     return GRADES[-1][1], GRADES[-1][2]
 
 
-def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
+def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None = None) -> dict:
     records = doc.get("records", [])
     lim = {clean(n) for n in (limited or []) if n}
+    policy = policy or {}
     if not records:
         return {"empty": True}
 
-    # 旧 → 新：时间升序，同一时刻 row 大的在前（row1 是最新）
-    ordered = sorted(records, key=lambda r: (r.get("time", ""), -int(r.get("row", 0) or 0)))
+    # 旧 → 新。十连可跨页且时间完全相同：先比较页，再比较行，最后保留存储次序。
+    ordered = [r for _, r in sorted(enumerate(records), key=lambda item: (
+        item[1].get("time", ""), -int(item[1].get("page", 0) or 0),
+        -int(item[1].get("row", 0) or 0), -item[0]))]
 
     counters: dict[str, int] = {}
     fives: list[dict] = []
     pools: "OrderedDict[str, dict]" = OrderedDict()
+    four_counts = {}
 
     for r in ordered:
         pool = r.get("pool_category", "") or "未知"
@@ -48,7 +53,7 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
         if stars == 5:
             p["five"] += 1
             name = r.get("name", "")
-            hit = bool(lim) and clean(name) in lim
+            classification, hit, off = classify_event(name, pool, r.get('pool_name', ''), r.get('time', ''), policy, lim)
             fives.append({
                 "name": name,
                 "time": r.get("time", ""),
@@ -58,11 +63,17 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
                 "type": r.get("type", ""),
                 "pos": p["pulls"],
                 "limited": hit,
-                "off": bool(lim) and not hit,
+                "off": off,
+                "classification": classification,
+                "four_characters": dict(four_counts.get(pool, {})),
             })
             counters[pool] = 0
+            four_counts[pool] = {}
         elif stars == 4:
             p["four"] += 1
+            if r.get('type') == '角色':
+                counts = four_counts.setdefault(pool, {})
+                counts[r['name']] = counts.get(r['name'], 0) + 1
 
     pulls = len(ordered)
     five_n = len(fives)
@@ -72,16 +83,47 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
         if s in stars_count:
             stars_count[s] += 1
 
-    avg = (sum(f["pity"] for f in fives) / five_n) if five_n else 0.0
-    grade_name, grade_color = _grade(avg) if five_n else ("数据太少", "#8fd6ff")
+    average_fives = [f for f in fives if f['pool'] != '新手观测']
+    avg = sum(f['pity'] for f in average_fives) / len(average_fives) if average_fives else 0.0
+    grade_name, grade_color = _grade(avg) if average_fives else ("数据太少", "#8fd6ff")
 
     up = sum(1 for f in fives if f["limited"])
     off = sum(1 for f in fives if f["off"])
     judged = up + off
 
     for p in pools.values():
-        p["avg_pity"] = round(p["pulls"] / p["five"], 1) if p["five"] else 0.0
+        completed = [f["pity"] for f in fives if f["pool"] == p["name"]]
+        p["avg_pity"] = round(sum(completed) / len(completed), 1) if completed else 0.0
+        p["current_pity"] = counters[p["name"]]
+        p['current_four_characters'] = four_counts.get(p['name'], {})
         p["rate"] = round(p["five"] / p["pulls"] * 100, 1) if p["pulls"] else 0.0
+
+    common_four = Counter(r.get('name', '') for r in ordered
+                          if int(r.get('stars', 0) or 0) == 4 and r.get('type') == '角色')
+    by_day = {}
+    for r in ordered:
+        try:
+            day = date.fromisoformat(r.get('time', '')[:10])
+        except (ValueError, TypeError):
+            continue
+        cell = by_day.setdefault(day, {'pulls': 0, 'five': 0})
+        cell['pulls'] += 1
+        cell['five'] += int(int(r.get('stars', 0) or 0) == 5)
+    activity = []
+    if by_day:
+        # 长期导入时显示最近 180 个自然日，补零以保留实际时间间隔。
+        end = max(by_day)
+        start = max(min(by_day), end - timedelta(days=179))
+        day = start
+        while day <= end:
+            activity.append(dict(date=day.isoformat(), **by_day.get(day, {'pulls': 0, 'five': 0})))
+            day += timedelta(days=1)
+    seen_pool = set()
+    close_golds = 0
+    for f in fives:
+        if f['pool'] in seen_pool and f['pity'] <= 10:
+            close_golds += 1
+        seen_pool.add(f['pool'])
 
     return {
         "empty": False,
@@ -91,6 +133,9 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
             "judged": bool(judged),
             "up": up,
             "off": off,
+            "limited": sum(f['classification'] == 'limited' for f in fives),
+            "standard": sum(f['classification'] == 'standard' for f in fives),
+            "unknown": sum(f['classification'] == 'unknown' for f in fives),
             "up_rate": round(up / judged * 100, 1) if judged else 0.0,
         },
         "totals": {
@@ -99,6 +144,7 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
             "four": stars_count["4"],
             "three": stars_count["3"],
             "avg_pity": round(avg, 1),
+            "avg_pity_samples": len(average_fives),
             "five_rate": round(five_n / pulls * 100, 2) if pulls else 0.0,
             "max_pity": max((f["pity"] for f in fives), default=0),
             "grade": grade_name,
@@ -111,6 +157,14 @@ def build_stats(doc: dict, limited: list[str] | None = None) -> dict:
             "last": ordered[-1].get("time", ""),
         },
         "bars": [{"index": f["index"], "pity": f["pity"], "name": f["name"]} for f in fives],
+        "insights": {
+            'fastest': min((f['pity'] for f in fives), default=None),
+            'longest': max((f['pity'] for f in fives), default=None),
+            'four_interval': round(pulls / stars_count['4'], 1) if stars_count['4'] else None,
+            'close_golds': close_golds,
+            'common_four': common_four.most_common(),
+            'activity': activity,
+        },
     }
 
 
@@ -118,7 +172,8 @@ def load_avatars(data_dir: Path | str | None) -> dict[str, str]:
     """data/avatars.json → {名字: 图片相对路径或 URL}。没有就返回空，卡片退回首字占位。"""
     if not data_dir:
         return {}
-    p = Path(data_dir) / "avatars.json"
+    from .resources import resource_file
+    p = resource_file('avatars.json', data_dir)
     if not p.exists():
         return {}
     try:
@@ -133,7 +188,9 @@ def load_avatars(data_dir: Path | str | None) -> dict[str, str]:
             url = info.get("url") or ""
         else:
             rel, url = str(info), ""
-        if rel and (base / rel).exists():
+        if rel and p.parent != base and (p.parent / rel).exists():
+            out[name] = str((p.parent / rel).resolve())
+        elif rel and (base / rel).exists():
             out[name] = rel            # 本地缓存优先，离线也能看
         elif url:
             out[name] = url            # 缓存不在就直连 wiki
@@ -144,9 +201,11 @@ def load_avatars(data_dir: Path | str | None) -> dict[str, str]:
 
 def render(doc: dict, data_dir: Path | str | None = None) -> str:
     limited = load_banners(data_dir)
-    stats = build_stats(doc, limited)
+    stats = build_stats(doc, limited, load_policy(data_dir))
     if not stats.get("empty"):
         stats["avatars"] = load_avatars(data_dir)
+        stats['avatars'] = {name: Path(src).as_uri() if Path(src).is_absolute() else src
+                            for name, src in stats['avatars'].items()}
         stats["limited"] = limited
     tpl = TEMPLATE.read_text(encoding="utf-8")
     payload = json.dumps(stats, ensure_ascii=False)

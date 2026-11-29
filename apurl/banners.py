@@ -45,3 +45,44 @@ def save(data_dir, names) -> Path:
     body = {"limited": sorted({clean(n) for n in names if clean(n)}), "note": NOTE}
     p.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
     return p
+
+
+def load_policy(data_dir) -> dict:
+    from .resources import resource_file
+    defaults = {}
+    try:
+        defaults = json.loads(resource_file('characters.json', data_dir).read_text('utf-8')).get('defaults', {}).get('roles', {})
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        raw = json.loads((Path(data_dir) / FILE).read_text(encoding='utf-8'))
+        result = raw if isinstance(raw, dict) else {'limited': load(data_dir)}
+    except (OSError, ValueError, TypeError):
+        result = {'limited': []}
+    if defaults:
+        result['roles'] = {**defaults, **result.get('roles', {})}
+    return result
+
+
+def save_policy(data_dir, policy):
+    p = Path(data_dir) / FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(policy, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def classify_event(name, category, pool_name, time, policy, legacy):
+    role = policy.get('roles', {}).get(clean(name), {})
+    classification = role.get('classification') or ('limited' if clean(name) in legacy else 'standard')
+    if role.get('standard_since'):
+        classification = 'standard' if time[:10] >= role['standard_since'] else 'limited'
+    if classification not in ('limited', 'standard', 'unknown'):
+        classification = 'unknown'
+    rules = [r for r in policy.get('rules', []) if r.get('category') == category
+             and (not r.get('pool_name') or r['pool_name'] == pool_name)
+             and (not r.get('start') or time[:10] >= r['start'])
+             and (not r.get('end') or time[:10] <= r['end'])]
+    eligible = category in ('弦定观测', '羁点观测')
+    up_names = {clean(n) for r in rules for n in r.get('up', [])} if policy.get('rules') else set(legacy)
+    judged = eligible and bool(up_names)
+    hit = judged and clean(name) in up_names
+    return classification, hit, judged and not hit

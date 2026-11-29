@@ -14,6 +14,11 @@ SIDEBAR_X = 0.19
 
 def find_panel(img: np.ndarray) -> Panel | None:
     """找游戏弹窗面板：高亮度 + 低饱和的大连通域。"""
+    # 抓图频率高时，不必每帧在 2K/4K 图上做大核形态学运算。
+    original_h, original_w = img.shape[:2]
+    scale = min(1.0, 960 / original_w)
+    if scale < 1:
+        img = cv2.resize(img, (960, round(original_h * scale)), interpolation=cv2.INTER_AREA)
     h, w = img.shape[:2]
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (0, 0, 185), (180, 48, 255))
@@ -36,7 +41,9 @@ def find_panel(img: np.ndarray) -> Panel | None:
         return None
     if cv2.contourArea(c) / (pw * ph) < 0.85:
         return None
-    return x, y, pw, ph
+    return (round(x / scale), round(y / scale),
+            min(original_w - round(x / scale), round(pw / scale)),
+            min(original_h - round(y / scale), round(ph / scale)))
 
 
 # (表头关键词, 列下标)。顺序敏感：必须先匹配「卡池」再匹配「名称」，

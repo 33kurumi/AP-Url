@@ -24,7 +24,8 @@ class OcrEngine:
                 raise RuntimeError(
                     "缺少 rapidocr_onnxruntime，请先 pip install -r requirements.txt"
                 ) from e
-            self._engine = RapidOCR()
+            # 游戏文字始终朝上。保留检测分辨率，过度缩小会把「4星」读成「4昼」。
+            self._engine = RapidOCR(use_cls=False)
             self.backend = "rapidocr"
         else:
             raise ValueError(f"不支持的 OCR 后端: {self.backend}")
@@ -43,3 +44,9 @@ class OcrEngine:
             ys = [p[1] for p in box]
             out.append(((min(xs), min(ys), max(xs), max(ys)), str(text), score))
         return out
+
+    def read_line(self, img: np.ndarray) -> str:
+        """已定位的单行文字直接识别，省掉文本检测和方向分类。"""
+        self._init()
+        result, _ = self._engine(img, use_det=False, use_cls=False)
+        return "".join(str(item[0]) for item in (result or []))

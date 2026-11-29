@@ -16,7 +16,8 @@ def _ratio(a: str, b: str) -> float:
 
 class Dictionary:
     def __init__(self, path: Path | None = None):
-        path = path or (ASSET_DATA / "mappings.json")
+        from .resources import resource_file
+        path = path or resource_file('mappings.json')
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         self.resource_version: str = raw.get("resource_version", "")
         # {"1": "弦定观测", ...}
@@ -25,6 +26,12 @@ class Dictionary:
         self.pools: dict[int, dict] = {int(k): v for k, v in raw["pools"].items()}
         # {"1:101010": {"name": "涂山小玉", "stars": 5}} — 只作纠错参考，不作为真值
         self.items: dict[str, dict] = raw.get("items", {})
+        try:
+            public = json.loads(resource_file('characters.json').read_text(encoding='utf-8'))
+            for name, info in public.get('characters', {}).items():
+                self.items.setdefault('public:' + name, {'name': name, 'stars': info.get('stars', 0)})
+        except (OSError, ValueError):
+            pass
 
         self.category_names = list(self.categories.values())
         self.pool_names = sorted({v["name"] for v in self.pools.values()})
