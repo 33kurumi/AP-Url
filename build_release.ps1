@@ -1,5 +1,5 @@
 # Build the standalone Windows x64 release; the old small launcher stays intact.
-param([string]$Python = '')
+param([string]$Python = '', [switch]$SourceZip)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if (-not $Python) {
@@ -11,5 +11,7 @@ if (-not $Python) {
 }
 & $Python -m PyInstaller --version
 if ($LASTEXITCODE -ne 0) { throw 'Install build dependencies: python -m pip install -r requirements-build.txt' }
-& $Python scripts/build_release.py
+$builderArgs = @('scripts/build_release.py')
+if ($SourceZip) { $builderArgs += '--source-zip' }
+& $Python @builderArgs
 if ($LASTEXITCODE -ne 0) { throw 'Standalone build failed; inspect the output above.' }

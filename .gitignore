@@ -32,6 +32,10 @@ data/characters.wiki.json
 data/ui_preferences.json
 data/window-state.json
 data/window-state.tmp
+data/software-update.json
+data/software-update.tmp
+data/updates/
+.apurl-update-backups/
 data/resources/
 data/public-resources-*.zip
 

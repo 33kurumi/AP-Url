@@ -75,7 +75,7 @@ def self_test(destination):
         result['checks']['bundled_imports'] = origins
         for relative in ['assets/icon.ico', 'data/mappings.json', 'data/characters.json',
                          'data/avatars.json', 'apurl/templates/report.html', 'LICENSE',
-                         'THIRD_PARTY_NOTICES.txt']:
+                         'THIRD_PARTY_NOTICES.txt', 'assets/update_app.ps1']:
             require(asset(relative).is_file(), relative)
         result['checks']['resources'] = True
 
@@ -116,6 +116,8 @@ def self_test(destination):
         from unittest.mock import Mock
         from .analysis import AnalysisPage
         from .dialogs import CharacterDialog, JsonImportDialog
+        from .software_update import Release
+        from .software_update_ui import SoftwareUpdateDialog
         from .store import Store
         from .characters import catalog
         from .report import render
@@ -140,7 +142,11 @@ def self_test(destination):
             require((root / 'summary.png').stat().st_size > 1000, 'empty PNG export')
             require(len(catalog(root)) >= 24, 'incomplete public catalog')
             require('涂山小玉' in render(store.load('bundle-test'), root), 'HTML template missing')
-            for dialog in [CharacterDialog(root), JsonImportDialog(root, 'bundle-test')]:
+            release = Release('9.9.9', 'v9.9.9', '更新诊断', '离线测试，不连接网络。',
+                'https://github.com/33kurumi/AP-Url/releases/tag/v9.9.9',
+                'AP-Url-v9.9.9-windows-x64.exe', '', 128)
+            for dialog in [CharacterDialog(root), JsonImportDialog(root, 'bundle-test'),
+                           SoftwareUpdateDialog(release, root)]:
                 dialog.close(); dialog.deleteLater()
             page.close(); page.deleteLater(); app.processEvents()
         result['checks']['analysis_dialogs_export_backup'] = True

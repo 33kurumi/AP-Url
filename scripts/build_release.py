@@ -1,5 +1,6 @@
 """Build a standalone EXE using public resources only (never copy local data/)."""
 import hashlib
+import argparse
 import importlib
 import importlib.metadata as metadata
 import json
@@ -95,6 +96,9 @@ def configure_hooks():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source-zip', action='store_true', help='Also snapshot working source; GitHub normally supplies tag archives')
+    args = parser.parse_args()
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64'):
         raise RuntimeError('Build this release using Windows x64 Python')
     fallback = configure_hooks()
@@ -112,6 +116,10 @@ def main():
     exe = ROOT / 'release-artifacts' / f'AP-Url-v{__version__}-windows-x64-{stamp}.exe'
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     exe.with_suffix('.sha256').write_text(f'{digest}  {exe.name}\n', encoding='ascii')
+    if not args.source_zip:
+        print(json.dumps(dict(file=str(exe), size=exe.stat().st_size, sha256=digest,
+                             public_resources=manifest['version']), ensure_ascii=False))
+        return
     # Snapshot reviewed working files, including new packaging code. git archive
     # HEAD would silently leave uncommitted fixes out of this release's source.
     paths = subprocess.check_output(['git', 'ls-files', '--cached', '--others',

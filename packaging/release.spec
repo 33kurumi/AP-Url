@@ -8,11 +8,12 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy
 root = Path(SPECPATH).parent
 sys.path.insert(0, str(root / 'runtime' / 'packages'))
 seed = root / 'build' / 'release-seed'
-version = os.environ.get('APURL_RELEASE_VERSION', '0.1.0')
+version = os.environ.get('APURL_RELEASE_VERSION', '0.1.1')
 stamp = os.environ.get('APURL_RELEASE_TIMESTAMP') or datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d-%H%M%S')
 datas = [(str(seed / 'data'), 'data'), (str(seed / 'licenses'), 'licenses'),
          (str(seed / 'THIRD_PARTY_NOTICES.txt'), '.'), (str(root / 'LICENSE'), '.'),
          (str(root / 'assets' / 'icon.ico'), 'assets'),
+         (str(root / 'assets' / 'update_app.ps1'), 'assets'),
          (str(root / 'apurl' / 'templates' / 'report.html'), 'apurl/templates')]
 datas += collect_data_files('rapidocr_onnxruntime', includes=['*.yaml', 'models/*.onnx'])
 for package in ['dxcam', 'onnxruntime', 'rapidocr-onnxruntime', 'numpy', 'PySide6',

@@ -2,7 +2,7 @@
 
 《蓝色星原：旅谣》的 Windows 本地抽卡记录采集与分析工具。通过截图和 OCR 读取游戏中的观测历史，支持自动翻页、手动翻页、多账号档案和工具内分析。
 
-不注入游戏进程、不读取或修改游戏内存、不拦截游戏网络流量。个人抽卡记录保存在本机；仅主动更新公共资料或同步 Wiki 时联网获取角色资料。
+不注入游戏进程、不读取或修改游戏内存、不拦截游戏网络流量。个人抽卡记录保存在本机；独立版可后台检查软件新版本，公共资料更新和 Wiki 同步按用户操作联网，不上传个人抽卡记录。
 
 [项目地址](https://github.com/33kurumi/AP-Url) · [抽卡顺序与历史保留规则](docs/draw-order-and-retention.md) · [JSON 导入示例](docs/json-import-example.json)
 
@@ -18,6 +18,7 @@
 - JSON 适配导入、预览、自检、写入前备份和备份恢复。
 - Ctrl＋滚轮缩放、定位当前账号数据文件、五池总结长图导出、运行日志导出。
 - 从 GitHub 一键更新作者维护的公共角色资料、默认分类、词典和头像。
+- 独立版自动检查软件新版，支持查看说明、下载校验、工具内安装重启和旧程序备份。
 
 ## 安装与启动
 
@@ -202,6 +203,8 @@ Release 附带的源码 ZIP 不含旧的小启动器，可直接运行 `run.py g
 | `data/ui_preferences.json`、`window-state.json` | 分析显示和窗口偏好 |
 | `data/debug/` | 文本日志、逐页 JSONL 和诊断图片 |
 | `data/exports/` | 导出的长图 |
+| `data/software-update.json`、`data/updates/` | 软件自动检查开关、下载缓存与更新助手日志 |
+| `.apurl-update-backups/`（EXE 同级） | 自动升级前的旧 EXE；与抽卡 JSON 备份分开 |
 | `data/resources/` | 已下载公共包及当前生效指针 |
 | `data/mappings.json`、`avatars.json` | 公共种子词典与头像索引 |
 | `data/avatars/` | 作者本地下载的头像缓存 |
@@ -263,9 +266,17 @@ Wiki 同步不自动替代用户确认过的分类；目录与头像分开维护
 
 ## 更新工具程序
 
-当前没有程序自动升级器。“更新数据”只更新公共资料。
+从 **v0.1.1** 起支持工具内软件更新；“更新数据”仍只更新公共角色资料。
 
-**独立版**：退出工具，备份同级 `data/`，将新版独立 EXE 放到原文件夹，运行新版并核对档案。旧 EXE 可以保留作回退，但不要同时启动两个版本写同一份数据。无需重新安装 Python 或依赖。
+**独立版**：在「数据 → 软件版本更新」点检查更新。启动时及运行期间每 6 小时也会在后台检查，可关闭自动检查；离线或限流时继续使用当前版本。只检测 GitHub 的正式 Release，草稿和预发行版不自动推荐，不会因版本更旧而降级。
+
+确认更新说明后点「下载新版」，可查看进度和取消。校验通过后点「安装并重启」：工具先结束自身，由独立助手等待 EXE 解锁，备份旧程序、替换当前入口并启动新版本。采集和公共资料更新期间不安装；个人记录、规则、备份和设置保留。当前入口文件名保留，实际软件版本以数据页显示为准。
+
+更新器优先使用同名 `.sha256` 附件；没有该附件时使用 GitHub API 提供的资产 SHA-256。两者都没有则提示作者补齐，不安装未经校验的文件。普通用户不需要下载或打开 `.sha256` 文件。
+
+旧 EXE 保存在同级 `.apurl-update-backups/`，新版本无法启动时会尝试恢复旧程序；如果新进程仍在运行但没有确认就绪，不强行终止它，状态写入 `data/updates/jobs/` 供核验。下载包及状态在 `data/updates/`，确认更新正常后可自行清理旧下载缓存和 EXE 备份。
+
+**v0.1.0 首次升级**：旧版尚无更新器，须手动下载一次 v0.1.1 或更高版本，放到原文件夹并保留 `data/`。之后才可使用工具内更新。手动升级仍始终可用。
 
 **源码版**：下载完整新项目，保留旧版本以便回退，不能只替换小启动器。
 
@@ -288,6 +299,7 @@ Wiki 同步不自动替代用户确认过的分类；目录与头像分开维护
 | 图像与文字 | OpenCV、NumPy、RapidOCR／ONNX Runtime | 定位面板与行列、识别文本、判定星级和检查画面稳定性 |
 | 数据与统计 | Python 数据模型、本地 JSON | 校验页面顺序、增量对齐、备份、统计和疑点核验 |
 | 公共资料 | MediaWiki API、GitHub HTTPS、ZIP／SHA-256 | 作者维护目录和头像，用户拉取经过校验的公共包 |
+| 软件更新 | GitHub Releases API、后台线程、独立 PowerShell 助手 | 比较版本、流式下载及校验，退出后替换程序并确认启动 |
 
 这是本地桌面程序，正常分析不启动 HTTP 服务，也不把浏览器当作主界面。HTML 模板只用于另存报告。
 
@@ -345,9 +357,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -Python 
 
 - `AP-Url-v<版本>-windows-x64-<时间戳>.exe`：用户下载的独立单文件。
 - 同名 `.sha256`：下载校验值。
-- `AP-Url-v<版本>-source-<时间戳>.zip`：本次构建对应的当前工作区源码，供审阅与许可要求使用。
+- 默认不另生成源码 ZIP：GitHub 按 Release 标签对应提交自动提供 `Source code (zip)` 和 `tar.gz`。若需要额外保存当前工作区快照，给 `build_release.ps1` 加 `-SourceZip`，或给 Python 构建脚本加 `--source-zip`。
 
-时间戳使用北京时间，格式为 `YYYYMMDD-HHMMSS`，同一轮的 EXE、校验文件和源码 ZIP 使用相同时间戳。例如 `AP-Url-v0.1.0-windows-x64-20261130-234829.exe`。
+时间戳使用北京时间，格式为 `YYYYMMDD-HHMMSS`，同一轮的 EXE、校验文件和可选源码 ZIP 使用相同时间戳。例如 `AP-Url-v0.1.1-windows-x64-20261201-010000.exe`。
 
 `build/` 是打包中间目录，包含依赖分析缓存、临时资源、未压缩验证版及诊断版本；正式产物在 `release-artifacts/`。发布成功后可以删除整个 `build/`，不影响独立 EXE 或个人档案。下次构建需装齐 `requirements-build.txt`，并重新生成中间文件；首次重建会较慢。两目录都已加入 Git 忽略，不应把大型缓存提交到仓库。
 
@@ -355,7 +367,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -Python 
 
 构建先校验 `public-data/manifest.json` 引用的公共包，只将白名单内的词典、目录和头像作为内置资料，不复制作者本机整个 `data/` 或 `runtime/`。运行依赖由 PyInstaller 收集，去除未使用的大型框架、浏览器模块和 OpenCV 视频解码插件；保留截图、图片、OCR 和原生界面所需组件，不使用 UPX。
 
-版本号读取 `apurl/__init__.py` 的 `__version__`，发布前同时更新 `pyproject.toml` 和命令行版本。先完成源码审阅、回归与构建，再把 EXE、校验值和对应源码包一起上传 Release；构建脚本不提交或上传 GitHub。
+版本号读取 `apurl/__init__.py` 的 `__version__`，命令行自动共用该版本；发布时同时更新 `pyproject.toml`。先完成源码审阅、回归与构建，再提交并推送用于构建的源码，给对应提交打同版本标签（例如 `v0.1.1`）。Release 上传独立 EXE 即可；建议附上脚本生成的小型 `.sha256` 作为兼容校验方式，GitHub 有资产摘要时不强制要求该附件。标签版本必须与 EXE 文件名内版本一致，附件使用构建脚本生成的命名规则，软件更新器据此识别。构建脚本不提交或上传 GitHub。
 
 单文件嵌入管理员清单，正常双击会在启动前由 Windows 请求 UAC；已提权时直接启动。用户只接触一个 EXE，无需仓库中的小启动器或本机 runtime。入口另带权限检查作为兜底。
 
@@ -412,7 +424,7 @@ New-Item -ItemType Directory -Force release-artifacts | Out-Null
 git archive --format=zip --output=release-artifacts/AP-Url-source-vX.Y.Z.zip HEAD
 ```
 
-替换真实版本号；`git archive HEAD` 不包含未提交修改。检查标签、README、依赖清单与启动器是否对应，再将完整源码包上传 GitHub Release。程序发布与公共资料发布是两个独立流程。
+替换真实版本号；`git archive HEAD` 不包含未提交修改。正常在 GitHub 发布时可直接使用其自动生成的标签源码包，不必重复手工上传。关键是该标签必须指向实际打包的代码提交，不能让自动源码与 EXE 版本不一致。程序发布与公共资料发布是两个独立流程。
 
 ### 代码布局
 
@@ -426,6 +438,7 @@ git archive --format=zip --output=release-artifacts/AP-Url-source-vX.Y.Z.zip HEA
 | `apurl/file_actions.py` | 定位文件、完整长图保存 |
 | `apurl/importer.py`、`audit.py`、`audit_dialog.py` | JSON 适配和本地核验 |
 | `apurl/characters.py`、`banners.py`、`resources.py`、`online_resources.py` | 角色规则与公共资料分发 |
+| `apurl/software_update.py`、`software_update_ui.py`、`assets/update_app.ps1` | 软件检查、下载、确认安装及退出后替换／回退 |
 | `apurl/gui.py`、`dialogs.py`、`cli.py` | 主窗口、对话框和命令行 |
 | `scripts/` | 头像获取、资料发布、运行时图标工具 |
 | `tests/` | 自动回归测试 |

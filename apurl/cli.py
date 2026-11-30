@@ -229,7 +229,8 @@ def main(argv=None):
         argv = ["gui"]      # 不带参数直接开界面
 
     ap = argparse.ArgumentParser(prog="apurl", description="蓝色星原：旅谣 抽卡记录读屏工具")
-    ap.add_argument("--version", action="version", version="apurl 0.1.0")
+    from . import __version__
+    ap.add_argument("--version", action="version", version=f"apurl {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):

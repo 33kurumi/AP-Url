@@ -124,7 +124,7 @@ class HomePage(QWidget):
         lay.setSpacing(12)
 
         lay.addWidget(TitleLabel("观测记录采集"))
-        cap = CaptionLabel("只截屏 + 点鼠标，不注入进程、不碰网络。采集时窗口沉到底层，结束后自动恢复。")
+        cap = CaptionLabel("采集仅截图和模拟点击，不注入进程、不读取游戏网络。采集时窗口沉到底层，结束后自动恢复。")
         cap.setTextColor(MUTED, MUTED)
         lay.addWidget(cap)
 
@@ -370,6 +370,13 @@ class DataPage(QScrollArea):
         project = SettingCardGroup('项目', self)
         project.addSettingCard(self._push_card('打开 GitHub', FIF.LINK, 'AP-Url 项目地址',
             'https://github.com/33kurumi/AP-Url', self.w.open_project))
+        from . import __version__
+        self.software_card = self._push_card('检查更新', FIF.SYNC, '软件版本更新',
+            f'当前 v{__version__} · 从 GitHub 正式 Release 下载新版软件', self.w.check_software_updates)
+        project.addSettingCard(self.software_card)
+        self.auto_software = CheckBox('独立版自动检查软件更新（启动时及每 6 小时）', self)
+        self.auto_software.setChecked(bool(getattr(self.w, '_software_auto_enabled', True)))
+        self.auto_software.toggled.connect(self.w.set_auto_software_updates)
         self.update_card = self._push_card('更新数据', FIF.SYNC, '从 GitHub 更新公共资料',
             '下载作者维护的词典、角色分类与头像；保留个人记录及自定义规则', self.w.update_public_data)
         project.addSettingCard(self.update_card)
@@ -378,6 +385,7 @@ class DataPage(QScrollArea):
         project.addSettingCard(self._push_card('导入资源包', FIF.FOLDER, '更新作者公共数据',
             '用户可导入你分发的资源包，不必操作 Wiki', self.w.import_resources))
         lay.addWidget(project)
+        lay.addWidget(self.auto_software)
         lay.addStretch(1)
 
     def _push_card(self, text, icon, title, content, fn):
@@ -433,6 +441,12 @@ class MainWindow(FluentWindow):
         self.uid = accounts[0] if accounts else ""
         self.worker: CollectWorker | None = None
         self.resource_worker = None
+        from .software_update import load_settings
+        self._software_auto_enabled = load_settings(self.data_dir)
+        self.software_check_worker = None
+        self.software_dialog = None
+        self._software_release = None
+        self._software_handoff_pending = False
         self._bottom_mode = False
         self._close_when_finished = False
         self.report_path = self.data_dir / "report.html"
@@ -459,6 +473,11 @@ class MainWindow(FluentWindow):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_keys)
         self._timer.start(45)
+        self._software_timer = QTimer(self)
+        self._software_timer.setInterval(6 * 60 * 60 * 1000)
+        self._software_timer.timeout.connect(self._auto_check_software)
+        self._software_timer.start()
+        QTimer.singleShot(2500, self._auto_check_software)
 
         try:
             self.data.refresh()
@@ -493,6 +512,9 @@ class MainWindow(FluentWindow):
         self.close()
 
     def start_collect(self):
+        if getattr(self, '_software_handoff_pending', False):
+            self._toast('正在准备软件更新，请稍候')
+            return
         if QApplication.activeModalWidget():
             return
         if self.worker and self.worker.isRunning():
@@ -668,6 +690,131 @@ class MainWindow(FluentWindow):
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl('https://github.com/33kurumi/AP-Url'))
 
+    # ---------- 软件更新（不替代公共资料更新） ----------
+    def set_auto_software_updates(self, enabled):
+        from .software_update import save_settings
+        self._software_auto_enabled = bool(enabled)
+        try:
+            save_settings(self.data_dir, enabled)
+        except OSError as exc:
+            self.home.append_log('自动检查设置保存失败：' + str(exc))
+
+    def _auto_check_software(self):
+        from .paths import is_frozen
+        if not is_frozen() or not self._software_auto_enabled or self._close_when_finished:
+            return
+        if self.worker and self.worker.isRunning() or self.software_dialog:
+            return
+        self.check_software_updates(False)
+
+    def check_software_updates(self, manual=True):
+        if self.software_check_worker and self.software_check_worker.isRunning():
+            return
+        from .software_update_ui import CheckWorker
+        self._software_check_manual = bool(manual)
+        self.data.software_card.setEnabled(False)
+        self.data.software_card.setContent('正在检查 GitHub 正式 Release…')
+        self.software_check_worker = CheckWorker(self)
+        self.software_check_worker.result.connect(self._software_checked)
+        self.software_check_worker.error.connect(self._software_check_error)
+        self.software_check_worker.finished.connect(self._software_check_finished)
+        self.software_check_worker.start()
+
+    def _software_checked(self, release):
+        from . import __version__
+        if self._close_when_finished:
+            return
+        self._software_release = release
+        self.data.software_card.setContent(f'发现 v{release.version} · 当前 v{__version__}' if release
+            else f'当前 v{__version__} · 暂无更高版本的正式 Release')
+        if release:
+            self.home.append_log(f'发现软件新版本 v{release.version}；可在数据页查看说明并下载。')
+            if self._software_check_manual:
+                self._show_software_update(release)
+            else:
+                InfoBar.info(title='发现软件更新', content=f'v{release.version} 已发布，可在「数据 → 软件版本更新」查看。',
+                    duration=10000, position=InfoBarPosition.TOP, parent=self)
+        elif self._software_check_manual:
+            self._toast('当前已是最新版本，或作者尚未发布更高版本的正式 Release')
+
+    def _software_check_error(self, text):
+        self.data.software_card.setContent('软件更新检查失败，可稍后重试；当前版本仍可使用')
+        self.home.append_log('软件更新检查失败：' + text)
+        if self._software_check_manual and not self._close_when_finished:
+            self._toast('检查失败：' + text, error=True)
+
+    def _software_check_finished(self):
+        self.data.software_card.setEnabled(True)
+        if self._close_when_finished:
+            self.close()
+
+    def _show_software_update(self, release):
+        if self.worker and self.worker.isRunning() or self.resource_worker and self.resource_worker.isRunning():
+            self._toast('请先结束采集或公共资料更新，再下载软件新版', error=True)
+            return
+        if self.software_dialog:
+            self.software_dialog.raise_()
+            return
+        from .software_update_ui import SoftwareUpdateDialog
+        dialog = SoftwareUpdateDialog(release, self.data_dir, self)
+        self.software_dialog = dialog
+        dialog.installRequested.connect(self._begin_software_install)
+        dialog.exec()
+        self.software_dialog = None
+        dialog.deleteLater()
+        if self._close_when_finished:
+            QTimer.singleShot(0, self.close)
+
+    def _begin_software_install(self, candidate, digest, version):
+        if self.worker and self.worker.isRunning() or self.resource_worker and self.resource_worker.isRunning():
+            self._toast('请等待当前任务结束后再安装', error=True)
+            return
+        try:
+            from .software_update import prepare_install, launch_installer
+            import time
+            plan, helper = prepare_install(candidate, digest, self.data_dir, version)
+            self._software_installer = launch_installer(plan, helper)
+            self._software_job = plan.parent
+            self._software_install_deadline = time.monotonic() + 25
+            self._software_handoff_pending = True
+            self.setEnabled(False)
+            self._software_install_poll = QTimer(self)
+            self._software_install_poll.timeout.connect(self._poll_software_installer)
+            self._software_install_poll.start(100)
+        except Exception as exc:
+            self._toast('无法准备更新：' + str(exc), error=True)
+
+    def _poll_software_installer(self):
+        import time
+        status = {}
+        try:
+            status = json.loads((self._software_job / 'status.json').read_text('utf-8-sig'))
+        except (OSError, ValueError):
+            pass
+        if status.get('state') == 'waiting':
+            self._software_install_poll.stop()
+            self.home.append_log('新版已校验，正在退出并由独立更新助手替换程序、重启；个人档案保留。')
+            if self.software_dialog:
+                self.software_dialog.accept()
+            self.close()
+            return
+        if status.get('state') == 'error' or self._software_installer.poll() is not None or time.monotonic() > self._software_install_deadline:
+            self._software_install_poll.stop()
+            self._software_handoff_pending = False
+            self.setEnabled(True)
+            message = status.get('message') or '更新助手没有就绪，当前软件未退出。请查看 data/updates/jobs 下的状态。'
+            self.home.append_log('软件更新交接失败：' + message)
+            if self.software_dialog:
+                self.software_dialog.status.setText(message)
+            self._toast(message, error=True)
+
+    def _mark_software_startup(self):
+        from .software_update import write_startup_ready
+        try:
+            write_startup_ready(self.data_dir)
+        except OSError as exc:
+            self.home.append_log('软件更新启动确认失败：' + str(exc))
+
     def export_logs(self):
         from PySide6.QtWidgets import QFileDialog
         from .runlog import export_logs
@@ -797,6 +944,20 @@ class MainWindow(FluentWindow):
         return self.analysis.export_pool_image()
 
     def closeEvent(self, event):
+        # Stop game input immediately, even if a background version check must
+        # finish before Qt can safely destroy its worker thread.
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+        if self.software_check_worker and self.software_check_worker.isRunning():
+            self._close_when_finished = True
+            self.software_check_worker.requestInterruption()
+            event.ignore()
+            return
+        if self.software_dialog and self.software_dialog.worker and self.software_dialog.worker.isRunning():
+            self._close_when_finished = True
+            self.software_dialog.reject()
+            event.ignore()
+            return
         if self.resource_worker and self.resource_worker.isRunning():
             self._close_when_finished = True
             self.home.append_log('正在完成公共资料更新，结束后自动退出…')
@@ -836,4 +997,5 @@ def run(data_dir: Path, cfg: dict | None = None):
     if not icon.isNull():
         w.setWindowIcon(icon)
     w.show()
+    QTimer.singleShot(0, w._mark_software_startup)
     sys.exit(app.exec())
