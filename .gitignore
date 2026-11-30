@@ -13,6 +13,7 @@ data/state.*.json
 data/learned_names.json
 data/report.html
 data/debug/
+data/exports/
 .shots/
 shots/
 .tmpdata/
@@ -44,4 +45,6 @@ wheelhouse/
 build/
 dist/
 release-artifacts/
+/bin/
 *.spec
+!packaging/release.spec

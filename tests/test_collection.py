@@ -66,6 +66,7 @@ class TestAutoCollection(unittest.TestCase):
         self.assertEqual(len(result), 5)
         self.assertFalse(full)
         self.assertEqual(why, "page_not_changed")
+        self.assertEqual(w.click_rel.call_count, 2)  # 切分类 + 一次翻页，不盲目补点。
 
     def test_identical_records_on_different_pages_are_kept(self):
         w = self.walker()
@@ -94,8 +95,52 @@ class TestAutoCollection(unittest.TestCase):
         ]):
             result, full, why = w.scan_pool(POOL, [])
         self.assertEqual(len(result), 9)
-        self.assertEqual(why, 'last_page')
+        self.assertEqual(why, 'incomplete_scan')
         self.assertFalse(full)
+
+    def test_delayed_transition_is_reread_without_an_extra_click(self):
+        w = self.walker()
+        with patch('apurl.walker.time.sleep'), patch('apurl.walker.parse_page', side_effect=[
+            (Page(1, rows()), {'page_position': (1, 3)}),
+            (Page(2, rows()), {'page_position': (2, 3)}),
+            (Page(2, rows()), {'page_position': (2, 3)}),
+            (Page(3, rows()), {'page_position': (3, 3)}),
+        ]):
+            result, full, why = w.scan_pool(POOL, [])
+        self.assertEqual(len(result), 15)
+        self.assertTrue(full)
+        self.assertEqual(why, 'last_page')
+        self.assertEqual(w.click_rel.call_count, 3)  # 切分类 + 两次翻页。
+
+    def test_skipped_page_is_rejected_before_accepting_terminal_rows(self):
+        w = self.walker()
+        with patch('apurl.walker.parse_page', side_effect=[
+            (Page(1, rows()), {'page_position': (1, 3)}),
+            (Page(3, rows()[:4]), {'page_position': (3, 3)}),
+        ]):
+            result, full, why = w.scan_pool(POOL, [])
+        self.assertEqual(len(result), 5)
+        self.assertFalse(full)
+        self.assertEqual(why, 'page_gap')
+
+    def test_failed_calibration_never_merges_ocr_variants_into_existing_history(self):
+        for explicit in [False, True]:
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as folder:
+                s = Session(Path(folder), {'full_rescan': explicit})
+                s.uid = '123'
+                old = [Record(POOL, '2026-11-27 12:22', '禁呪', stars=3).to_dict()]
+                s.store.save({'uid': '123', 'records': old}, '123')
+                s.store.latest_scan_counts = Mock(return_value={POOL: 74})
+                walker = Mock()
+                walker.frame.return_value = (np.zeros((100, 200, 3), np.uint8), (0, 0, 200, 100))
+                walker.scan_pool.return_value = ([Record(POOL, '2026-11-27 12:22', '禁', stars=3)], False, 'last_page')
+                with patch('apurl.walker.Walker', return_value=walker):
+                    s.collect_auto([POOL])
+                result = s.finalize()
+                self.assertEqual(s.store.load('123')['records'], old)
+                self.assertEqual(result['new'], 0)
+                self.assertTrue(result['detail'][POOL]['withheld'])
+                self.assertEqual(result['detail'][POOL]['scanned'], 1)
 
     def test_elevation_mismatch_stops_before_clicking(self):
         if sys.platform != "win32":
@@ -113,6 +158,14 @@ class TestAutoCollection(unittest.TestCase):
         with patch("apurl.walker.click") as click:
             w.click_rel((0, 0, 200, 100), .93, .84)
         click.assert_not_called()
+
+    def test_cancelled_before_collect_does_not_report_missing_panel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stop = threading.Event(); stop.set()
+            s = Session(Path(folder), stop_event=stop)
+            with patch('apurl.walker.Walker') as walker:
+                self.assertEqual(s.collect_auto([POOL]), {})
+                walker.assert_not_called()
 
     def test_transient_missing_panel_is_retried(self):
         w = Walker(Dictionary(), Mock(), {"panel_timeout": 1})

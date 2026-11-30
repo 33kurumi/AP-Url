@@ -20,6 +20,9 @@ class Record:
     raw_name: str = ""          # OCR 原始文本，便于排查
     suspect: bool = False       # 词典有疑问，建议人工复核
     source: str = "ocr"
+    position_verified: bool = False  # 页码明确且页内行数完整，不能拿回退页号当证据。
+    draw_index: int = 0             # 本账号/卡池内校准后的抽卡序号，名称纠错不改变它。
+    gold_conflict: bool = False     # 文字与金色背景存在冲突，必须复核。
 
     @property
     def fingerprint(self) -> str:

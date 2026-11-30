@@ -79,6 +79,9 @@ class CollectWorker(QThread):
             detail = "　".join(f"{k} +{v['new']}" for k, v in result["detail"].items()
                               if v["new"])
             msg = f"新增 {result['new']} 条记录"
+            withheld = [name for name, item in result['detail'].items() if item.get('withheld')]
+            if withheld:
+                msg += '；' + '、'.join(withheld) + '扫描未完成，已保留旧数据，请查看日志'
             self.okSignal.emit(msg + ("　" + detail if detail else ""), s.uid)
         except Exception as e:
             import traceback
@@ -349,6 +352,10 @@ class DataPage(QScrollArea):
                                              "使用当前账号的本地记录重新统计", self.w.render_report))
         group.addSettingCard(self._push_card("导出 HTML", FIF.DOCUMENT, "导出分析副本",
                                              "可选：保存为 data/report.html", self.w.export_report))
+        group.addSettingCard(self._push_card('定位 JSON', FIF.FOLDER, '定位当前账号数据文件',
+                                             '在资源管理器中选中当前账号的 records 文件', self.w.reveal_records))
+        group.addSettingCard(self._push_card('导出长图', FIF.DOCUMENT, '五个卡池抽卡总结',
+                                             '保存完整 PNG 长图，包括屏幕外的五星记录', self.w.export_pool_image))
         group.addSettingCard(self._push_card("导入 JSON", FIF.DOCUMENT, "JSON 新增导入",
                                              "先看格式示例，适配并预览后确认新增", self.w.import_json))
         group.addSettingCard(self._push_card('本地自检', FIF.SEARCH, 'JSON 历史自检与恢复',
@@ -398,6 +405,10 @@ class DataPage(QScrollArea):
             f"UID {st.get('uid') or '—'}    ·    记录 {n} 条    ·    上次导入 {st.get('last_import_at') or '从未导入'}"
         )
         self.stat.setWordWrap(True)
+        checkpoints = [f'{pool}：#{item["checkpoint"]["draw_index"]}，{item["checkpoint"].get("time", "")}'
+                       for pool, item in st.get('pools', {}).items() if item.get('checkpoint')]
+        if checkpoints:
+            self.stat.setText(self.stat.text() + '\n上次结束点：' + '；'.join(checkpoints))
         if load_error:
             self.stat.setText('档案读取失败，请使用下方「本地自检」：' + load_error)
         scans = store.latest_scan_counts(self.w.uid)
@@ -405,7 +416,7 @@ class DataPage(QScrollArea):
                       for pool, count in scans.items()
                       if sum(r.get('pool_category') == pool for r in doc.get('records', [])) != count]
         if mismatches and st.get('last_import_source') != 'json':
-            self.stat.setText(self.stat.text() + '\n需校准：' + '；'.join(mismatches) + '。下一次自动采集将完整重扫对应卡池。')
+            self.stat.setText(self.stat.text() + '\n窗口数量提示：' + '；'.join(mismatches) + '。180天滚动、历史导入都可能产生此差异；只供核验，不会因此自动删历史或重扫覆盖。')
         lim = load_banners(self.w.data_dir)
         policy = load_policy(self.w.data_dir)
         self.limited_card.setContent(f"已配置 {len(policy.get('roles', {}))} 个角色、{len(policy.get('rules', []))} 组历史 UP 规则"
@@ -778,6 +789,12 @@ class MainWindow(FluentWindow):
 
     def open_dir(self):
         os.startfile(str(self.data_dir))
+
+    def reveal_records(self):
+        return self.analysis.locate_data_file()
+
+    def export_pool_image(self):
+        return self.analysis.export_pool_image()
 
     def closeEvent(self, event):
         if self.resource_worker and self.resource_worker.isRunning():

@@ -1,385 +1,461 @@
-# AP-Url · 蓝色星原 观测记录采集器
+# AP-Url · 蓝色星原观测档案
 
-从《蓝色星原：旅谣》的 **观测记录** 界面读屏采集抽卡记录，增量合并成本地 JSON，并生成抽卡分析页。
+《蓝色星原：旅谣》的 Windows 本地抽卡记录采集与分析工具。通过截图和 OCR 读取游戏中的观测历史，支持自动翻页、手动翻页、多账号档案和工具内分析。
 
-**不注入进程、不修改内存、不劫持网络流量。** 只做两件事：截屏 + 模拟鼠标点击（点击可以关掉，只用截图模式）。
+不注入游戏进程、不读取或修改游戏内存、不拦截游戏网络流量。个人抽卡记录保存在本机；仅主动更新公共资料或同步 Wiki 时联网获取角色资料。
 
-## 为什么是读屏
+[项目地址](https://github.com/33kurumi/AP-Url) · [抽卡顺序与历史保留规则](docs/draw-order-and-retention.md) · [JSON 导入示例](docs/json-import-example.json)
 
-先把不可行的路走完，再解释为什么只剩这一条：
+> 普通用户使用 Release 中的 `AP-Url-v<版本>-windows-x64-<时间戳>.exe` 单文件独立版，已内置 Python、界面依赖和 OCR 模型。仓库根目录约 208 KiB 的旧 `AP-Url.exe` 仅供源码启动，两者用途不同。
 
-| 方案 | 结论 |
-|---|---|
-| 读本地日志 | **不落地**。游戏是 Unity + IL2CPP，`GachaManager:OnReceiveGacha` 只打调用栈不带数据；`PersistentDataPath/Log/MJLog_*.log` 里没有任何抽卡实体 |
-| 抓包解密 | **自研协议**。`Lens.Framework.Managers.KcpSocket` + gate v3（ECDH 临时密钥 → HKDF 分方向派生 → AES-GCM），要拿到明文必须做双向中间人 |
-| 注入 hook | 技术上可行，但游戏带 ACE 反作弊，注入属于明确的高危行为 |
-| 读存档 | 记录由服务器按需下发，存档里没有 |
-| **读屏 OCR** | **本方案**。零注入、零流量改动，代价是慢（3~4 s/页） |
+## 功能
 
-类似工具（蓝色星原的小助手）走的是第二条路——在游戏自有 gate 协议上做中间人，登录后自己构造「查历史」请求，再把结果上传到第三方站点换分享链接。这套做法需要信任它的驱动与证书，本仓库不采用。
+- 自动点击分类和翻页；也可只截图，由用户手动翻页。
+- 优先 DXcam／DXGI 抓屏，失败回退 MSS，兼容可捕获的全屏画面。
+- 多账号 JSON 档案、增量结束点对齐、180 天窗口外历史保留。
+- 工具内的抽卡总结、卡片模式、数据统计，无需打开浏览器。
+- 最近 UP／常驻五星、出金间隔、已垫抽数、分布参考线、常见四星角色、观测节奏。
+- JSON 适配导入、预览、自检、写入前备份和备份恢复。
+- Ctrl＋滚轮缩放、定位当前账号数据文件、五池总结长图导出、运行日志导出。
+- 从 GitHub 一键更新作者维护的公共角色资料、默认分类、词典和头像。
 
-## 它到底怎么工作
+## 安装与启动
 
-游戏把抽卡历史渲染成一张表，**4 列 × 5 行 / 页**，左下角有页码 `N/M`，两侧是翻页箭头：
+### 普通用户：单文件独立版
 
-```
-类型 | 名称          | 卡池名称 | 抽卡时间
-灵子 | 焰境之灵(3星) | 桃笺为契 | 2026-11-27 12:22
-角色 | 枫糖(4星)     | 桃笺为契 | 2026-11-27 12:22
-角色 | 法兰塔(5星)   | 始源观测 | 2026-11-27 01:48   ← 整行金黄底
-```
+1. 从 [GitHub Releases](https://github.com/33kurumi/AP-Url/releases) 下载 `AP-Url-v<版本>-windows-x64-<时间戳>.exe`。
+2. 放到自己可管理的文件夹，双击运行并接受 Windows 管理员授权。
+3. 无需安装 Python 或下载依赖；首次运行会在 EXE 同级创建 `data/`，用于保存个人档案、设置、日志和公共资料更新。
 
-采集流程：
+单文件版适用于 Windows 10／11 x64。启动时会临时解压运行库，首次启动可能需要稍等；运行时的临时文件与长期保存的 `data/` 分开。移动工具时，连同同级 `data/` 一起移动；只删除 EXE 不会删除个人档案。
 
-1. 截屏，用「高亮度 + 低饱和的大连通域」找弹窗面板 —— 不写死像素，分辨率自适应；
-2. 对面板跑 PP-OCR，拿到所有文本块及坐标；
-3. 用**表头文字**（类型 / 名称 / 卡池名称 / 抽卡时间）反推四个列中心 —— 这张表没有竖线，靠投影找边框不可行；
-4. 按 y 坐标聚类成行，每行拆成 4 个字段；
-5. 归一化：全角括号转半角、`2026-11-2712:22` 补空格、`(N星)` 抽出来当星级；
-6. 5 星行做**颜色二次校验**（金黄底），文本和颜色对不上时以颜色为准；
-7. 卡池名与道具名走**有限集合纠错**（词典只有 103 个道具 + 5 个池，实测 `桃笔为契` → `桃笺为契` 这类错误可以机械修掉）；
-8. 分类**不读左侧菜单**，直接从「卡池名称」反推——分类与池是 1:1，比读高亮状态稳；
-9. 点右箭头翻页，直到命中已有记录或箭头置灰；
-10. 切下一个分类，重复；最后按序列对齐合并进 `data/records.json`。
+角色目录和头像随独立版提供一份公共资料，后续可在数据页从 GitHub 更新；首次使用不需要先同步 Wiki。游戏记录采集仍要求本机运行游戏，独立版没有改变采集方式。
 
-## 识别引擎：为什么是 PP-OCR
+### 开发者：源码环境
 
-实测对比（同一批截图）：
+- Windows 10／11；目前已在 Windows 11、Python 3.12 64 位环境验证。
+- 项目声明 Python 3.10+，推荐使用 Python 3.12 64 位。
+- 首次安装依赖需要网络。OCR 模型随 RapidOCR 依赖提供，无需另找模型文件。
 
-| 引擎 | 结果 |
-|---|---|
-| ddddocr | **不可用**。`岚境之灵(3星)` → `岗境之灵门星`；表头四列串成 `举名称地称抽间` |
-| **PP-OCRv4（RapidOCR）** | **可用**。表头、名称、分类、UID 全对，残留只有卡池名个别字错，靠词典收回 |
-
-同类项目用的都是 PP-OCR 家族，这也是选它的原因：
-
-| 项目 | 识别方案 |
-|---|---|
-| MAA | `fastdeploy_ppocr_maa.dll` + `resource/PaddleOCR/{det,rec}/inference.onnx` |
-| ALAS | `cnocr`（`module/ocr/al_ocr.py` 的 `AlOcr(CnOcr)`，mxnet 老方案） |
-| BAAH | `pponnxcr`（PP-OCR 的 onnx 移植） |
-| okww / oknte | `ok/task/TaskExecutor.py` 支持四后端 `paddleocr / dgocr / onnxocr / rapidocr`，全是 PP-OCR 变体 |
-| 星铁小助手 | `PaddleOCR-json.exe` 子进程 |
-
-本仓库选 **RapidOCR**（`rapidocr_onnxruntime`）：只依赖 onnxruntime，模型随包自带，pip 装得上，跨平台。不用原始 `paddleocr`，因为它拖 500MB 的 paddlepaddle。
-
-## 安装
-
-```bash
-pip install -r requirements.txt
-```
-
-建议 Python 3.10+。OCR 模型随包自带，不需要额外下载。界面依赖（PySide6 + QFluentWidgets）也在里面 —— 这就是个 GUI 工具，不需要拆成两份。
-
-Windows 上如果 `python` 指向的不是你常用的解释器，装的时候和跑的时候都写绝对路径，例如：
+下载完整项目并解压，或克隆仓库。在项目根目录打开 PowerShell：
 
 ```powershell
-& "C:\Users\<you>\AppData\Local\Programs\Python\Python312\python.exe" -m pip install -r requirements.txt
+git clone https://github.com/33kurumi/AP-Url.git
+Set-Location AP-Url
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run.py gui
 ```
 
-## 界面技术
+已经下载 ZIP 的用户从创建 `.venv` 开始执行即可。没有 `py` 命令时，用已安装 Python 的完整路径替代 `py -3.12`。安装和运行使用同一个解释器，不需要激活虚拟环境。
 
-界面上和本机那些自动化脚本对齐，用的是 **PySide6 + QFluentWidgets**（带无边框窗口 / Mica / 深色主题），不是 tkinter。
+Release 附带的源码 ZIP 不含旧的小启动器，可直接运行 `run.py gui`，或按下文执行 `build_launcher.ps1` 生成源码启动器；普通用户应下载独立 EXE。
 
-同机其它工具实际用的技术，供对照：
+依赖包含 PySide6、QFluentWidgets、RapidOCR、ONNX Runtime、OpenCV 和 Windows 截图／输入组件，体积会明显大于小启动器。
 
-| 工具 | 界面技术 |
+### 源码方案的双击启动器
+
+安装好依赖后，双击项目根目录的 `AP-Url.exe`。启动器嵌入管理员清单，普通权限下会由 Windows 弹出 UAC 确认；拒绝授权则不启动。
+
+如果游戏以管理员权限运行，自动模拟点击需要工具具有相应权限。从终端直接运行 Python 时，应使用管理员终端。权限一致不保证游戏一定接收模拟输入，程序仍会检查实际翻页结果。
+
+启动器会优先查找本地 `runtime`，然后尝试 `APURL_PYTHON`、`python.txt`、项目虚拟环境和本机 Python。首次用户不需要 `runtime`；不要复制作者电脑生成的运行时目录。
+
+启动失败或缺包时，使用终端查看错误：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe run.py gui
+```
+
+## 采集记录
+
+1. 打开游戏的「概率说明 → 历史记录」，保持游戏可见且未最小化。
+2. 工具进入「采集」，选择自动或手动模式、卡池和节奏。
+3. 从该卡池第 1 页开始。首次建立可靠顺序，需要连续采到末页。
+4. 开始后工具沉到底层，游戏切到前台；结束后工具恢复并刷新分析。
+
+| 操作 | 行为 |
 |---|---|
-| ok-ww / ok-nte / BAAH | **PySide6 + QFluentWidgets + qframelesswindow**（OK-script 体系，`src/ui/*.py` 里清一色 `from qfluentwidgets import ...`） |
-| MAA | C++ / Qt6 原生 |
-| Auto-MAS | Electron 壳（`AUTO-MAS.exe` + `resources.pak` + `ffmpeg.dll`）+ Python 后端 |
-| ALAS | 本地 Web 服务 + 浏览器（Flask 风格，`alas.py` 起 HTTP 再打开页面） |
-| March7th | PyQt5 |
+| 自动切页 | 脚本点击分类和右箭头，核对页码、行数及分类 |
+| 手动切页 | 用户翻页；稳定画面排队识别，不必逐页等 OCR 完成 |
+| F8 | 开始采集；采集中不会重复启动任务 |
+| F9 | 停止继续抓图，处理已捕获页面并收尾 |
+| 恢复正常 | 结束采集并解除置底，恢复工具窗口；不是暂停后原地继续 |
+| 完整重扫并校准 | 用户核验后主动使用；普通扫描不会因总数差自动开启 |
 
-选 PySide6 是为了直接复用 Fluent 那套控件（SegmentedWidget / SettingCard / InfoBar），写出来的东西和 ok-ww 是同一个观感，而且用户环境里通常已经装了。
+手动抓图默认间隔 0.08 秒，需要连续两帧稳定。动画、截图和 OCR 耗时也会影响采集速度；翻页太快、画面未稳定或被遮挡仍可能漏采。日志显示已捕获与待识别页数。F9 后需要等待队列处理结束。
 
-## 使用
+自动翻页发现同页时先等待重读，不盲目补点。跳页、缺行、分类未切换或五星判定冲突会阻止接受异常结果，不把失败当作扫描完成。尚未验证的结果可能仅留在诊断日志中，不保证 F9 前每张截图都能合并进档案。
 
-### 图形界面（推荐）
+### 全屏与兼容性
 
-```bash
-python run.py          # 不带参数直接开界面
-python run.py gui      # 等价写法
-```
+默认优先 DXGI Desktop Duplication，失败时回退桌面截图。无需固定要求关闭全屏，但独占全屏、HDR、驱动、远程会话或遮挡可能影响捕获。遇到黑帧会重试并提示；无边框全屏可作为兼容选项。
 
-窗口左侧包含**抽卡分析**、**采集**和**数据**。在采集页选「自动切页」或「手动切页」，勾上要扫的卡池，点开始：
+### 配置
 
-| 操作 | 说明 |
+可参考 `config.example.yaml`，在项目根目录创建 `config.local.yaml`，或用 `gui --config` 指定文件。配置不会自动上传。
+
+完整采集遇到 `max_pages` 上限时，应核对窗口页数并调整配置中的 `max_pages`；不要把上限中止当作完整历史。需要观察页码变化和停止原因，不能只看“已到末页”。
+
+## 分析页面
+
+### 概览
+
+- **最新 UP**：最近从弦定观测或羁点观测抽到的五星。
+- **最新常驻**：最近从角色常驻、灵子常驻或新手观测抽到的五星。
+- 两项均依据抽到时的卡池分类，悬停看来源和时间；不是 Wiki 当前最新角色，也不是当前正在运行的卡池预告。没有这类记录时显示占位。
+- 总体平均出金排除新手池和当前未完成的已垫区间。例：75、30（新手）、35，对应 `(75+35)/2=55` 抽/金。
+- 每个卡池自身的平均单独计算，没有五星时显示横线。
+
+### 三种视图
+
+| 视图 | 内容 |
 |---|---|
-| **自动切页** | 点开始后工具窗口沉到底层，把游戏切到前台，脚本自己点左侧分类、点右箭头翻页，扫完自动回到工具窗口 |
-| **手动切页** | 点开始后自己翻页 / 切分类，默认每 0.08 s 抓屏，**稳定画面才送去识别**；翻完按 F9 |
-| `F8` | 开始 / 结束 |
-| `F9` | 中止并收尾（已采到的数据照样入库） |
+| 抽卡总结 | 五星汇总、卡池切换、已垫和逐次出金进度条 |
+| 卡片模式 | 五个卡池纵向分组，显示总抽数、每金花费、五星数及最新在前的头像卡片 |
+| 数据统计 | 四池统计表、出金分布、最快／最久出金、四星统计、观测节奏和底部五池总结 |
 
-手动模式的抓图和 OCR 是两个线程：按设置的间隔抓图，连续两帧稳定后才排队。默认采样窗口约 0.16 秒，另加截图处理和动画开销；通常可先按每页约 0.2～0.3 秒尝试，不必等 OCR 完成再翻页。截图资源持续复用，面板在缩略图上定位以降低采样开销。
+统计表顺序为弦定观测、羁点观测、角色常驻、武器常驻，不含新手池。表格中的“武器常驻”对应游戏内部的“灵子常驻”；其它采集分类仍保留游戏原名。
 
-已捕获的稳定画面暂存为临时图片，不再受 8 帧队列限制。日志显示待识别页数；按 F9 后停止抓图并处理完队列，完成后清理临时图片。降低抓图间隔只能提高采样频率，不能加快 OCR。
+条目详情默认隐藏，可切换为出金详情或本段四星角色数量。普通滚轮用于上下滚动，不切换卡池标签。
 
-自动模式要求工具与游戏具备匹配的输入权限。如果游戏以管理员权限运行，请退出工具，再右键 `AP-Url.exe` 选择「以管理员身份运行」。权限不匹配时会明确报错。切分类后会核对卡池名称；点击无效会报告未完成，不会把它当成已到末页。
+### 统计口径
 
-识别只处理表格和页码，跳过菜单、长说明和文字方向分类。底部页码优先用于判断是否到末页，并用于区分不同页上同名、同分钟的真实重复记录。
+- 已确认出金间隔按同一卡池的抽卡序号差计算，普通名称和三星／四星校正不会增加抽数或移动五星位置。
+- 旧 OCR 顺序未确认、缺页、断档或五星位置冲突时显示待核验，不输出确定的间隔。相关区间未核实时，总体平均及最快／最久结果也可能暂不显示。
+- 出金分布排除新手池和待核验区间。九个十抽档的统一参考概率是：
 
-采完窗口自动回来并切到工具内「抽卡分析」。页面包含档案汇总、五星头像、按卡池的出金进度条、卡片模式和数据统计；最新记录在最上面。重新打开工具会优先加载最近更新的账号，也可用页面右上角切换账号。`数据 → 导出 HTML` 仅用于另存副本，不需要浏览器查看日常分析。
-
-窗口会记住关闭时的大小、位置与最大化状态。采集时保持置底，不再最小化；可按 F9，或使用采集页／托盘的「恢复正常」结束采集并解除置底，已捕获的页面继续处理保存。
-
-总体平均出金排除新手池；每个卡池自身的统计仍单独显示。出金分布柱和期望线也排除新手池，统一九档参考概率为 `(1.3,1.2,1.1,1.0,0.9,0.8,2.2,4.0,1.5)/14`，每档期望个数为该概率乘当前五星样本数。
-
-**关于全屏**：窗口切换用的是 `SetForegroundWindow` + `AttachThreadInput` 兜底，能自己把游戏提到前台，不需要你手动 Alt+Tab，也不需要同时开着两个窗口。
-
-截图优先使用 DXGI Desktop Duplication（DXcam），支持 DirectX 全屏画面；不可用时自动回退 MSS 桌面截图。不再要求关闭全屏。不同显卡驱动、HDR 和游戏显示模式仍可能影响抓图效果，黑帧时会先重试，再明确提示失败；无边框全屏仍可作为兼容选项。
-
-### 命令行
-
-```bash
-# 或者装成命令
-pip install -e .
-apurl gui
-
-# 全自动采集（会接管鼠标）
-python run.py capture
-
-# 只截图不点击、不写文件（先验证面板识别对不对）
-python run.py capture --dry-run --debug shots
-
-# 只扫某几个分类
-python run.py capture --pool 弦定观测 新手观测
-
-# 离线解析已有截图（调参、复现问题用）
-python run.py parse shots\*.png --out out.json
-
-# 生成分析页 / 看导入进度
-python run.py report
-python run.py state
+```text
+(1.3, 1.2, 1.1, 1.0, 0.9, 0.8, 2.2, 4.0, 1.5) / 14
 ```
 
-运行前把游戏窗口打开、停在「观测记录」界面（`概率说明 → 历史记录`）。
+各档概率之和为 1；横虚线的期望个数＝该档概率×个人有效五星数。它是项目采用的参考分布，不声称是官方逐抽概率分布。
 
-### 双击启动（AP-Url.exe）
+- 角色池 58.3 抽、武器池 46.7 抽是另外展示的参考均值，不等于个人实测平均，也不用于反推上述九档概率。
+- “十抽内连金”统计相邻五星间隔不超过十抽的次数。记录没有十连批次 ID，不能据此确定同一十连多金。
+- 四星间隔为总抽数／四星总数；常见四星角色只统计角色类型，按数量展示前十二种。
+- 观测节奏最多显示最近 180 个自然日，日期缺口补零，当天出金显示金色；悬停可看当天数量。
+- 不歪率依赖已配置的角色和历史 UP 规则。角色是否限定与当期是否 UP 分开处理；不知道的规则不应随意补成确定结论。
 
-项目根目录的 `AP-Url.exe` 是个 **200 KB 的启动器**。它做的事就是替你敲一遍 `pythonw run.py`，但**跑起来的进程名也叫 `AP-Url.exe`**，不是任务管理器里那个 `pythonw.exe`：
+### 缩放、定位和截图
 
-启动器已嵌入 `requireAdministrator` 清单。普通权限下双击会弹出 Windows UAC 授权框，确认后启动管理员进程；已经提升权限时 Windows 不重复询问。拒绝授权则不启动，不会关闭 UAC 或绕过授权。
+- Ctrl＋滚轮缩放分析页，范围 40%～200%；也可使用「−／比例／＋」。
+- 点击比例或 Ctrl＋0 恢复 100%；比例和详情选项会记住。
+- 「定位数据文件」或数据页「定位 JSON」会选中当前账号的记录文件。
+- 「导出五池长图」包含统计页底部五个卡池总结及屏幕外记录，遵循当前详情选项，不受滚动位置和页面缩放影响。
+- 图片默认保存到 `data/exports/`，可自选位置。超长图分块渲染为同一张 PNG，不自动上传。
+- `导出 HTML` 是另存分析副本，日常使用不需要浏览器。
 
-- 启动器本身：C# 编译的壳，无控制台，找不到东西会弹窗
-- `runtime\AP-Url.exe`：**`pythonw.exe` 的本体副本改了名**（99 KB → 换了图标资源后 287 KB）。进程名 = 映像文件名，只有换名字这一个办法
-- `runtime\` 同时带上 `python312.dll`（6.6 MB）、`python3.dll`、`vcruntime140*.dll`，整个目录 **7.1 MB**。这样 exe 的导入表由同目录直接命中，**不依赖系统 PATH、不依赖 Python 装在哪儿**，把项目整个搬到另一台装了同样 Python 的机器上也能跑
-- 找解释器的顺序：`runtime\AP-Url.exe` → `APURL_PYTHON` → `python.txt` → `.venv\Scripts\pythonw.exe` → `%LOCALAPPDATA%\Programs\Python\Python3xx\` → `PATH`。`runtime\` 不在时自动退化成用系统 `pythonw.exe`（进程名就变回去了）
-- 必须和 `run.py` 同一层
+窗口大小、位置和最大化状态也会在退出后保存。
 
-> 走过的弯路记一下：用 `python -m venv` 做 `runtime\AP-Url.exe` 是不行的 —— 3.12 起 venv 里的 `python.exe` 是**重定向器**，它会再拉起真正的 `pythonw.exe`，任务管理器里照样是 pythonw。必须是解释器**本体副本**。
+## 增量、180 天窗口和备份
 
-`runtime\` 是本机生成的，不进仓库。换机器 / 升级 Python 后重建：
+**游戏展示窗口不等于本地累计历史。** 本地允许保存超过 180 天的记录。
 
-```powershell
-.\make_runtime.ps1      # 探测已装 Python，复制副本 + dll + 生成 _pth + 打图标
-.\build_launcher.ps1    # 重编启动器（换图标才需要）
-```
+1. 已验证档案按上次最新序号和时间对齐结束点，只接收之前没有的新位置。
+2. 对应位置的名称等属性可以校准；普通文字变化不是新增抽卡的依据。
+3. 即使自然扫完整个当前窗口，也保留没有出现在窗口中的更老序号。
+4. 本地总数与窗口数不同只作核验提示，不自动触发全量覆盖或删除。
+5. 结束点过期、顺序无法唯一对齐、五星边界冲突时，本次结果待核验，旧历史和结束点不前移，不猜跨断档抽数。
+6. 旧格式 OCR 档案缺少可靠序号时，由用户核验后主动完整校准。首次校准保留范围外历史和 JSON 手动新增；接近 180 天截断边界而无法安全定位时拒绝覆盖。
 
-`_pth` 里带 `win32`、`win32\lib`、`Pythonwin` 三条，是因为 `_pth` 走的是隔离模式，`pywin32.pth` 不会自动执行；`run.py` 顶部那句 `import pywin32_bootstrap` 也是为这个补的，删了 `import win32api` 就会报错。
+每次接受的记录写入前，先备份旧 records 与对应 state，再原子替换主文件。备份失败则不替换。首次创建没有上一份可备份；备份不会自动清理。
 
-> **为什么这 6.6 MB 省不掉**：`python312.dll` 是 CPython 的解释器本体（词法、字节码编译、求值循环、GC、内建 C 模块全在里面），exe 的导入表直接指向它，没有精简版可换。区别只在于「从项目目录加载」还是「从系统 Python 目录加载」——后者要**单机自用**才行，本仓库为了不绑 PATH / 不绑安装位置，选择了自带。对比本机同类工具：ALAS 带 `python37.dll` 3.58 MB（toolkit 共 1147 MB）、Auto-MAS 带 `python312.dll` 6.65 MB（共 448 MB）、March7th 用 PyInstaller 把它压进 14 MB 的 exe 里。想做到 MAA 那样 0.34 MB，只能不用 Python。
+数据页提供自检、建议预览与备份恢复。疑似错字、重复、序号缺口和窗口数量差都需要结合证据核验，不会默认自动删除。恢复整个旧备份会同时回退该账号其它卡池，操作前注意预览。
 
-源码是 `launcher.cs`。图标取 `assets\icon.ico`，exe 体积随图标大小在 130~210 KB 之间浮动。
+详见 [抽卡顺序与历史保留规则](docs/draw-order-and-retention.md)。
 
-**换图标**：csc 只认「多尺寸 ico，且含 16/32/48 这些小尺寸 BMP 条目」。网上转换器、或 `Icon.save(sizes=[(256,256)])` 这种只有 256 一张的 ico，会直接编译失败。所以先把方图裁好，再用一行 PIL 打包：
+## JSON 导入
 
-```powershell
-python -c "from PIL import Image; Image.open('your.png').convert('RGBA').resize((256,256)).save('assets/icon.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
-.\build_launcher.ps1
-```
-
-现用图标是从游戏立绘裁出来的头部特写（原图取了中间 72% 的方形）。`assets\备用.ico` 是更早那版紫色星图，留着当备份。
-
-#### 图标到底会被谁显示（为什么以前是 Python 的）
-
-同一个软件图标在三个地方来自三个不同源头，改一处不会连带另两处：
-
-| 显示位置 | 数据来源 | 本项目怎么处理 |
-|---|---|---|
-| 任务管理器「应用 / 进程」页、Alt+Tab、任务栏 | 窗口的 `WM_SETICON`（谁拥有窗口就用谁的图标） | `gui.py` 里 `app.setWindowIcon` / `w.setWindowIcon` + `SetCurrentProcessExplicitAppUserModelID`，让任务栏把窗口归到自己名下而不是 `pythonw.exe` |
-| 任务管理器「详细信息」页、资源管理器 | exe 的 PE 资源（`RT_GROUP_ICON`） | `scripts\set_exe_icon.py` 把 `assets\icon.ico` 写进 `runtime\AP-Url.exe` |
-| 项目根的 `AP-Url.exe`（启动器） | csc 编译时 `/win32icon` 嵌进去 | `build_launcher.ps1` 自动带 |
-
-`runtime\AP-Url.exe` 是 `pythonw.exe` 的字节副本，所以「详细信息」那一列原来读到的还是 Python 的图标、`FileDescription` 也还是 "Python"。`scripts\set_exe_icon.py` 用 Win32 的 `BeginUpdateResource / UpdateResource / EndUpdateResource` 原地替换 `RT_ICON` + `RT_GROUP_ICON`（这正是不联网的 rcedit 干的事），`make_runtime.ps1` 每次重建 `runtime\` 后都会自动调它，换图标不用重新编译任何东西：
-
-```powershell
-.\make_runtime.ps1     # 复制解释器 + 生成 _pth + 替换图标
-```
-
-只有 exe 名字（`FileDescription` 之类的版本信息）还是 Python 的，那个字段在 `RT_VERSION` 里，结构和字符串表都得手工拼，成本高、日常看不到，没做。
-
-换完图标如果资源管理器还显示旧图，那是 **Windows 图标缓存**在作怪（`iconcache_16/32/48/256/768.db` 按尺寸分库存，列表视图和超大图标各读一条）。exe 本身没问题 —— 用 `PrivateExtractIcons` 从 exe 里直接抓 16/32/48/256，四个尺寸都是新图。清缓存：
-
-```powershell
-ie4uinit.exe -show
-Stop-Process -Name explorer -Force
-Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force
-Start-Process explorer.exe
-```
-
-`build_launcher.ps1` 保持纯 ASCII 有一个原因：Windows PowerShell 5.1 读「无 BOM 的 UTF-8」会按 GBK 解码，脚本里的中文注释会变乱码，连带把字符串引号弄坏，`& $csc` 那几行直接解析报错（"必须在 / 运算符后面提供一个值表达式"）。改脚本时别再塞中文进去。
-
-想换成免装 Python 的绿色包（自带运行时、约 74 MB 单文件）也能做，那是 PyInstaller 单文件打包；但既然你自己机器上库都装齐了，启动器这条路更轻，改代码也不用重新打包。
-
-命令行子命令（`state` / `report`）直接用 `python run.py ...` 跑。
-
-
-## 角色头像
-
-分析页的五星卡片会显示头像。头像不是按名字去猜，而是走了一条更硬的路：wiki 上官方立绘缩略图的文件名就是游戏内资源名 `Tex_icon_hero_get_<物品ID>.png`，而 `data/mappings.json` 里每条记录正好有 `1:<物品ID>` 这个键 —— 所以直接拿 ID 拼文件名去取，OCR 把名字纠错错了也不影响。
-
-```bash
-python scripts/fetch_avatars.py            # 抓全部（约 24 个角色）
-python scripts/fetch_avatars.py 法兰塔 枫糖  # 只补某几个
-```
-
-- 图片缓存到 `data/avatars/`，**不进 git**（版权 + 体积）；映射表 `data/avatars.json` 入库。
-- 缓存不在时，报告页会直接引用 wiki 的图片 URL，联网也有图；断网才退回名字首字的色块。
-- `岚境之灵`、`焰境之灵`、`魂引` 这类是道具/灵装，wiki 上没有 `hero_get` 图标，因此仍然显示首字占位。
-
-图片来源是 B 站 wiki（`wiki.biligame.com/ap`）的 MediaWiki API：先按 `Tex_icon_hero_get_<ID>` 查 `File:` 命名空间拿到缩略图地址（256 px），再下载。不抓 HTML、不猜 hash 路径，所以脚本很轻，角色更新后重跑一次就行。
-
-## 限定角色与不歪率
-
-出金到底算不算「歪」，取决于这期 UP 的是谁，工具没法替你猜，所以做成手选：
-
-**数据页 → 统计口径 → 限定角色 → 选择…**，弹窗按 3 列列出所有角色，勾上你认的限定/UP 角色，保存到 `data/banners.json`（属于个人设置，不进 git）。
-
-选完之后：
-
-- 分析页四宫格多出「不歪率」和「歪」两格，不歪率 = 中 UP 金数 / 判定过的金数
-- 每张五星卡片右上角标 `UP`（金色）或 `歪`（红色）
-- 一个都不勾就不显示这两格，不会硬算
-
-判定按名字精确匹配（会先去掉 `法兰塔(4星)` 这种 OCR 尾巴），所以改名/换皮不影响已有记录。
-
-## 增量导入与防重合
-
-数据页提供 **本地历史自检**（建议、预览、备份后修正与恢复）、日志导出，以及作者公共资源包导出/导入。所有记录保存统一在覆盖前备份上一份记录和状态。详见 [自检、日志与分发说明](docs/history-audit-and-distribution-2026-11-29.md)。
-
-数据页支持 **JSON 新增导入**：先显示格式示例，再适配、预览和确认；重复导入去重，写入前自动备份。详见 [JSON 示例](docs/json-import-example.json) 与 [校准、导入和角色管理说明](docs/analysis-import-update-2026-11-29.md)。
-
-扫描条数与本地档案不一致时可勾选「完整重扫并校准」。读齐全部页且行数正常后，扫描覆盖时间区间以新结果为准，修正旧 OCR 残留；区间外历史与用户 JSON 新增保留。
-
-角色管理可手动补充或显式同步 Wiki，按星级筛选，独立设置限定/常驻身份、转常驻日期与历史 UP 时间段。分析条目下的小字默认隐藏，可切换详情或四星角色数；数据统计下方展示五个卡池的纵向总结。
-
-第一次是全量，之后每次只翻到「上次记到的那一条」为止。
-
-**去重不能用时间**：一次十连的 5 条记录时间戳完全相同（`12:22` / `01:48`），时间做不了边界，也做不了 key。所以用**计数配额**：
-
-```
-fingerprint = 时间 | 类型 | 名称 | 星级      ← 同一分钟同名同星会完全撞车
-旧数据里某个 fingerprint 有 n 条  →  这次最多放行「超出 n」的部分
-```
-
-这样做的好处是用户来回翻页、主手动模式反复抓同一页，都不会产生重复记录；也不需要依赖「记录时间」做边界（游戏有 1 小时延迟，最新记录时间不等于导入时刻）。
-
-手动采集在读到页码时按「卡池分类 + 页码」去重，同一页来回翻只接收一次；不同页上相同的抽卡记录仍会保留。页码未读到时只能按整页内容去重，因此两页内容完全相同时仍有歧义。
-
-停止条件（三个，任一命中即结束该池）：
-
-1. 某一页的行指纹与已有记录头部重合（遍历到旧数据了）；
-2. 读取的页码表明当前页等于总页数；
-3. 没有读到页码时，用右箭头亮度作兜底判断。
-
-点击并重试后仍没有翻动属于自动操作失败，不标记为完整扫描。具体修复与验证见 [采集问题分析](docs/collection-review-2026-11-29.md)。
-
-`state.json` 记录：
-
-| 字段 | 含义 |
-|---|---|
-| `last_import_at` | 导入那一刻的时间（**不是**最新记录时间，避免延迟造成漏采） |
-| `pools.<分类>.last_record_time` | 该池最新一条的记录时间 |
-| `pools.<分类>.full_scan` | 这次是否扫到了最后一页 |
-| `uid` | 屏幕左下角 `UID:xxxxx`，多账号自动分文件 |
-
-## 配置
-
-```bash
-copy config.example.yaml config.local.yaml
-```
-
-`config.local.yaml` 已被 gitignore。可调项：等待时长、最多翻页数、窗口标题关键词、调试图输出目录，以及面板内各按钮的相对坐标（默认值来自 2560×1600 实测，全部是比例，换分辨率不用改）。
-
-## 导出格式
-
-`data/records.json`：
+进入「数据 → JSON 新增导入」：先查看格式示例，选择文件或粘贴 JSON，再适配预览、确认新增。编辑输入后需重新预览。
 
 ```json
 {
-  "schema": "lsxy-gacha-ocr",
-  "schema_version": 1,
-  "uid": "14708579493",
-  "exported_at": "2026-11-27T20:00:00+08:00",
+  "uid": "123456789",
   "records": [
     {
       "pool_category": "弦定观测",
-      "time": "2026-11-27 12:22",
-      "name": "枫糖",
+      "time": "2026-11-26 12:00",
+      "name": "涂山小玉",
       "type": "角色",
-      "stars": 4,
-      "pool_name": "桃笺为契",
-      "page": 1,
-      "row": 3,
-      "suspect": false
+      "stars": 5
     }
   ]
 }
 ```
 
-`suspect: true` 表示这条 OCR 有疑问（名称不在词典、时间没解析出来），建议人工复核。
+支持常见容器和字段别名、卡池分组、星级写法、时间格式与数量展开；未知分类要求指定，不猜其它游戏编号。非法字段、混合 UID 或无法识别的结构会提示，不能承诺任意 JSON 都能无条件适配。
 
-## 公共资料更新
+导入按数量去重、写入前备份。外部 JSON 的顺序以提供的数据为基础，不等于截图验证；混入无法定位的历史时可能需要核验。示例 UID 为虚构值。
 
-公共资料可通过「数据 → 更新数据」从 GitHub 下载作者维护的角色目录、分类、词典和列表头像。作者同步 Wiki 并微调后，运行 `python scripts/publish_data.py`，审阅并推送 `public-data/` 即可发布资料更新。用户无需操作 Wiki，也不必重新下载 EXE。详见 [公共资料更新与统计说明](docs/github-data-and-statistics-2026-11-29.md)。
+## 文件位置与隐私
+
+| 路径 | 用途 |
+|---|---|
+| `data/records.<UID>.json` | 当前账号抽卡记录；通用档案是 `records.json` |
+| `data/state.<UID>.json` | 结束点、扫描状态；通用档案是 `state.json` |
+| `data/backups/` | 历次记录与状态备份 |
+| `data/banners.json` | 本地角色分类和历史 UP 配置 |
+| `data/characters.wiki.json`、`characters.local.json` | 本地 Wiki 缓存和手动角色目录 |
+| `data/ui_preferences.json`、`window-state.json` | 分析显示和窗口偏好 |
+| `data/debug/` | 文本日志、逐页 JSONL 和诊断图片 |
+| `data/exports/` | 导出的长图 |
+| `data/resources/` | 已下载公共包及当前生效指针 |
+| `data/mappings.json`、`avatars.json` | 公共种子词典与头像索引 |
+| `data/avatars/` | 作者本地下载的头像缓存 |
+
+个人记录、状态、规则、缓存、日志、图片导出和备份已加入 `.gitignore`。日志可能包含 UID、物品、时间及文件路径，公开反馈前自行检查。程序不会自动上传这些内容。
+
+## 更新公共资料
+
+### 用户
+
+点击「数据 → 从 GitHub 更新公共资料 → 更新数据」。完成后自动刷新分析，失败则继续使用原资料。
+
+下载内容是作者维护的词典、角色资料、默认分类和头像；个人记录、备份、自定义角色分类和个人 UP 规则保留。用户不需要操作 Wiki、填写 token 或手动导入 ZIP。离线时可导入作者提供的资源包作为替代方式。
+
+**“更新数据”不更新程序代码，也不安装 Python 或依赖。** 用户已有自定义分类时，它会优先于作者默认值。
+
+### 作者
+
+1. 在角色管理中同步 Wiki，检查星级、分类和转常驻日期，微调后保存。
+2. 更新角色一览头像，再生成发布包：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/fetch_avatars.py
+.\.venv\Scripts\python.exe scripts/publish_data.py
+```
+
+3. 审阅生成的 `public-data/manifest.json` 和它指向的 `resources-<校验值>.zip`，一起提交并推送到 `main`。
+
+```powershell
+git add -- public-data
+git diff --cached --stat
+git commit -m "Update public character resources"
+git push origin main
+```
+
+首次启用更新功能，还必须提交对应程序代码，之后仅更新资料通常不需要重编启动器或发布程序新版本。
+
+默认清单地址：
+
+```text
+https://raw.githubusercontent.com/33kurumi/AP-Url/main/public-data/manifest.json
+```
+
+只上传 Release 附件不会更新这个地址。脚本只生成文件，不自动提交或推送 GitHub；分支或仓库变更时也要调整客户端地址。
+
+公共包排除 UID、records、state、个人 UP 期次和日志，包含作者确认的默认角色分类。客户端下载时校验大小、SHA-256、包内文件清单，再切换生效版本。确认没有清单引用后才清理旧 ZIP，不要全局忽略 `*.zip`。
+
+### Wiki 与图片来源
+
+元数据从 [蓝色星原 BWIKI](https://wiki.biligame.com/ap/角色一览) 的角色目录和模板字段读取，保存为本地缓存；头像采用角色一览的 `Tex_icon_hero_l_<ID>.png`，通过 MediaWiki `imageinfo` 查询真实图片地址，不拼接 CDN 哈希路径。
+
+例如涂山小玉 ID 为 `101010`，对应 `File:Tex_icon_hero_l_101010.png`。单独更新头像可传名称：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/fetch_avatars.py 涂山小玉 源千代
+```
+
+Wiki 同步不自动替代用户确认过的分类；目录与头像分开维护。未来角色可先进入目录，但不因此成为“最新抽到的 UP”。新卡池、灵子和词典条目未必能靠角色 Wiki 同步全部补齐，需作者检查维护。
+
+## 更新工具程序
+
+当前没有程序自动升级器。“更新数据”只更新公共资料。
+
+**独立版**：退出工具，备份同级 `data/`，将新版独立 EXE 放到原文件夹，运行新版并核对档案。旧 EXE 可以保留作回退，但不要同时启动两个版本写同一份数据。无需重新安装 Python 或依赖。
+
+**源码版**：下载完整新项目，保留旧版本以便回退，不能只替换小启动器。
+
+1. 退出旧工具，先备份整个旧 `data/`。
+2. 将记录、状态、banners、手动目录、偏好、backups、resources 等个人数据迁到新版对应位置。
+3. 保留新版公共种子文件，不要用旧 `mappings.json`、`avatars.json` 覆盖；公共资料可重新点更新。
+4. 新文件夹重新创建 `.venv` 并安装依赖；不要移动复制含旧绝对路径的 `.venv` 或本机 `runtime`。
+5. 核对 UID、记录数和出金间隔，再自行清理旧版本。数据格式变动应遵循当次版本的迁移说明。
+
+## 技术实现
+
+### 技术栈与职责
+
+| 层次 | 实现 | 职责 |
+|---|---|---|
+| 启动 | 独立版 PyInstaller 引导；源码版 C#／.NET Framework；Windows UAC manifest | 独立版加载内置运行库；源码小启动器查找 Python 并传入 `run.py` |
+| 桌面界面 | Python、PySide6、QFluentWidgets | 导航、采集控制、多账号档案、原生分析和对话框 |
+| 系统交互 | Win32／ctypes、pywin32、PyAutoGUI | 查找游戏窗口、处理 DPI／输入权限、切前台与模拟点击 |
+| 截图 | DXcam／DXGI，MSS 回退 | 获取游戏所在屏幕区域，在线程内复用并释放截图资源 |
+| 图像与文字 | OpenCV、NumPy、RapidOCR／ONNX Runtime | 定位面板与行列、识别文本、判定星级和检查画面稳定性 |
+| 数据与统计 | Python 数据模型、本地 JSON | 校验页面顺序、增量对齐、备份、统计和疑点核验 |
+| 公共资料 | MediaWiki API、GitHub HTTPS、ZIP／SHA-256 | 作者维护目录和头像，用户拉取经过校验的公共包 |
+
+这是本地桌面程序，正常分析不启动 HTTP 服务，也不把浏览器当作主界面。HTML 模板只用于另存报告。
+
+### 从截图到统计
+
+1. **定位和抓图**：查找游戏窗口并取得物理像素坐标，检查权限和有效画面；DXGI 不可用时尝试 MSS。面板定位使用亮度、饱和度及连通区域，较大画面先缩小进行定位，再映射回原图。
+2. **页面解析**：裁剪记录区域和底部页码，OCR 返回文本、坐标及置信度；按表头／相对列位置和纵向位置组装记录，统一时间、括号及名称写法。词典用于名称校准，五星还会结合背景颜色检查冲突。
+3. **采集验证**：自动模式点击后核对页码是否前进；手动模式只接收稳定画面。连续页码、每页行数、分类、时间顺序和五星判定共同决定页面是否能被接受，回退猜出的页号不能充当顺序证据。
+4. **对齐并落盘**：把新扫描与本地旧序列的重叠段对齐，确认唯一结束点后新增前缀，并校准对应位置的属性；先备份旧数据，再替换记录文件，最后更新扫描状态。
+5. **展示**：`report.build_stats()` 生成各视图共用的统计结构，原生控件绘制概览、卡片、进度条和图表；另存 HTML 也使用这份统计结构。
+
+OCR 不是固定速度的逐帧识别。采集运行在 `QThread`，通过信号通知界面；手动模式另设抓图线程，将稳定截图落临时文件后排队，由识别端依次消费。这样抓图不必等待每页 OCR，F9 后仍要处理已捕获队列。DXGI／MSS 对象在所属线程创建和释放，避免跨线程复用原生截图资源。
+
+### 抽卡身份与出金边界
+
+游戏记录只有分钟时间，没有可直接读取的唯一抽卡 ID。同一分钟出现相同名称完全可能，不能简单按“时间＋名称”去重。
+
+| 字段 | 含义 |
+|---|---|
+| `pool_category`、`time`、`name`、`type`、`stars` | 卡池分类、时间及可展示属性 |
+| `page`、`row` | 本次截图中的页码和行号；翻页窗口变化后不代表永久身份 |
+| `position_verified` | 该页位置和行完整性是否已核验 |
+| `draw_index` | 本账号、同一卡池内校准后的持久抽卡序号 |
+| `raw_name`、`suspect` | 原始 OCR 文本与疑似错误标记 |
+| `gold_conflict`、`source` | 五星证据是否冲突，以及 OCR／JSON 等来源 |
+
+已验证序列的新增判断使用连续位置、时间和“是否五星”的结构，普通名称及三星／四星区别不决定新增数量。两个金之间的抽数按 `draw_index` 差计算，因此中间的名称校准不会移动金的位置。首个金只能以已保存序列起点为基准，不能推断尚未保存的历史。
+
+重复时间造成多种对齐可能、重叠段不足或结束点已过期时，程序保留旧历史并提示核验，不用总数差倒推出缺失记录。外部 JSON 没有截图证据，可信程度受原文件顺序和内容限制。完整规则见[抽卡顺序与历史保留规则](docs/draw-order-and-retention.md)。
+
+### 界面、缩放和长图
+
+分析内容作为 `QGraphicsProxyWidget` 嵌入 `QGraphicsView`，通过变换实现 Ctrl＋滚轮缩放；内容布局仍使用原生 Qt 控件。三种分析视图只构建当前所选内容，避免隐藏视图的最小高度和四星换行干扰布局。
+
+导出时重新构建五池总结，按完整内容高度渲染，分块抓取控件并逐行压缩写入同一张 PNG。它不是桌面截屏，所以不受当前滚动位置、可见区域及分析缩放影响。
+
+### 本地数据与公共资料的边界
+
+个人记录、扫描状态、偏好和备份以 JSON／本地文件保存，不依赖数据库。记录替换前会备份旧 records 和对应 state；records 与 state 分别通过临时文件替换，并非跨两个文件的数据库事务。
+
+作者侧的 Wiki 缓存和微调结果经 `publish_data.py` 筛选成公共包，清单给出 ZIP 文件、大小和 SHA-256。客户端先检查下载及包内内容，再切换生效版本；个人角色分类和历史 UP 配置优先于作者默认值。这里更新的是资料，不执行下载的代码，也不更新启动器或 Python 依赖。
+
+## 构建、发布与开发
+
+### 构建 Release 单文件版
+
+使用 Windows x64、Python 3.12，在项目根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -Python .\.venv\Scripts\python.exe
+```
+
+生成于 `release-artifacts/`：
+
+- `AP-Url-v<版本>-windows-x64-<时间戳>.exe`：用户下载的独立单文件。
+- 同名 `.sha256`：下载校验值。
+- `AP-Url-v<版本>-source-<时间戳>.zip`：本次构建对应的当前工作区源码，供审阅与许可要求使用。
+
+时间戳使用北京时间，格式为 `YYYYMMDD-HHMMSS`，同一轮的 EXE、校验文件和源码 ZIP 使用相同时间戳。例如 `AP-Url-v0.1.0-windows-x64-20261130-234829.exe`。
+
+`build/` 是打包中间目录，包含依赖分析缓存、临时资源、未压缩验证版及诊断版本；正式产物在 `release-artifacts/`。发布成功后可以删除整个 `build/`，不影响独立 EXE 或个人档案。下次构建需装齐 `requirements-build.txt`，并重新生成中间文件；首次重建会较慢。两目录都已加入 Git 忽略，不应把大型缓存提交到仓库。
+
+作者当前机器的 `build/build-tools/` 保留了一份不足 1 MiB 的 PyInstaller 扩展规则，用于兼容本机不完整的 hooks 安装。构建脚本优先使用正常安装的规则，仅在缺失时自动使用这份副本，并传给打包子进程。清理缓存时可只保留该目录，其余中间文件会重新生成；换电脑时应按 `requirements-build.txt` 正常安装构建依赖。
+
+构建先校验 `public-data/manifest.json` 引用的公共包，只将白名单内的词典、目录和头像作为内置资料，不复制作者本机整个 `data/` 或 `runtime/`。运行依赖由 PyInstaller 收集，去除未使用的大型框架、浏览器模块和 OpenCV 视频解码插件；保留截图、图片、OCR 和原生界面所需组件，不使用 UPX。
+
+版本号读取 `apurl/__init__.py` 的 `__version__`，发布前同时更新 `pyproject.toml` 和命令行版本。先完成源码审阅、回归与构建，再把 EXE、校验值和对应源码包一起上传 Release；构建脚本不提交或上传 GitHub。
+
+单文件嵌入管理员清单，正常双击会在启动前由 Windows 请求 UAC；已提权时直接启动。用户只接触一个 EXE，无需仓库中的小启动器或本机 runtime。入口另带权限检查作为兜底。
+
+打包后可运行显式诊断 `--self-test <结果JSON路径>`：使用临时样本检查包内依赖、真实 OCR 推理、分析视图、导出和备份，不点击游戏、不联网，也不读取个人抽卡记录；Release EXE 的诊断同样受其管理员清单约束。受限自动测试环境可用 `APURL_BUILD_VALIDATION=1` 构建相同依赖载荷的目录验证版，不提权且无需单文件解压；该目录版不是交付给用户的产品。离屏诊断通过后仍应在目标机器验收游戏采集。
+
+### 启动器和本机运行时
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_launcher.ps1
+```
+
+`build_launcher.ps1` 使用 Windows .NET Framework 的 C# 编译器生成根目录 `AP-Url.exe`，嵌入图标与管理员 manifest。改启动入口、manifest 或图标时重编；只改 Python 页面或识别代码通常无需重编小启动器，但仍需向用户交付新源码。
+
+`make_runtime.ps1` 是可选的本机工具：复制解释器与 DLL，让进程名显示为 AP-Url。生成的 `_pth` 仍指向本机 Python 的标准库和依赖，**不是可分发的便携 Python**。不要把作者本机 runtime 当作用户依赖包。
+
+### 源码方案中两个同名 EXE 的区别
+
+| 文件 | 实际身份 | 作用与使用方式 |
+|---|---|---|
+| 根目录 `AP-Url.exe`（约 208 KiB） | 由 `launcher.cs` 编译的 C# 启动器 | 用户双击的入口；申请管理员权限，找到解释器，传入 `run.py`，启动后退出 |
+| `runtime/AP-Url.exe`（当前约 288 KiB） | 复制并更换图标的 `pythonw.exe` | 真正执行 Python 代码的解释器；由外层启动器调用，任务管理器中因此显示 AP-Url，不应作为用户双击入口 |
+
+默认调用关系：根目录启动器 → `runtime/AP-Url.exe run.py` → `apurl.cli` → 图形界面。没有本机 runtime 时，启动器依次尝试环境变量、`python.txt`、项目虚拟环境及本机 Python。
+
+`runtime/` 中各部分的作用：
+
+- `AP-Url.exe`：解释器进程，不包含项目业务代码；单独运行也不会自动知道要执行 `run.py`。
+- `python312.dll`、`python3.dll`、`vcruntime*.dll`：对应 Python 版本的解释器核心和原生运行库。
+- `python312._pth`：指定标准库、DLL 扩展和第三方依赖的位置，目前仍引用生成它的电脑上的绝对路径。
+- `packages/`：可选的本地依赖覆盖目录；当前含 DXcam，`apurl/__init__.py` 会优先加入模块搜索路径。它不是所有依赖的完整副本。
+
+所以根目录 EXE、小体积 runtime、项目源码和已安装依赖各有职责；当前不是两个互相独立的完整软件。内层解释器不负责弹出 UAC，正常由外层启动后继承其权限。`runtime/` 已被 Git 忽略；当前机器仍使用它，不应作为无用文件清理。Python 升级或移动后需要重新生成并检查依赖覆盖目录兼容性。
+
+以上两个 EXE 是源码运行方案；Release 单文件使用 `packaging/entry.py` 和 `packaging/release.spec` 构建，已包含解释器和依赖，不经过这两个旧入口。
+
+### 测试
+
+在项目根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
+.\.venv\Scripts\python.exe -m compileall -q apurl scripts tests
+git diff --check
+```
+
+回归测试主要使用模拟画面和离屏 Qt，不会自动点击真实游戏。测试覆盖抽卡顺序、滚动窗口、五星边界、增量合并、导入、备份、界面切换、缩放和长图导出；通过测试不等于所有显卡与游戏显示模式均已实机验收。
+
+### 发布源码版
+
+审阅并提交完整源码后，可从对应提交导出源码 ZIP，避免混入本地环境和个人数据：
+
+```powershell
+New-Item -ItemType Directory -Force release-artifacts | Out-Null
+git archive --format=zip --output=release-artifacts/AP-Url-source-vX.Y.Z.zip HEAD
+```
+
+替换真实版本号；`git archive HEAD` 不包含未提交修改。检查标签、README、依赖清单与启动器是否对应，再将完整源码包上传 GitHub Release。程序发布与公共资料发布是两个独立流程。
+
+### 代码布局
+
+| 路径 | 内容 |
+|---|---|
+| `apurl/parser.py`、`layout.py`、`ocr.py` | 截图文本、表格位置和星级解析 |
+| `apurl/capture.py`、`screen.py`、`walker.py`、`session.py` | Windows 输入、抓屏、翻页和采集流程 |
+| `apurl/draw_sequence.py`、`store.py` | 抽卡身份、结束点对齐、历史保留与备份 |
+| `apurl/report.py`、`gacha_probability.py` | 统计与参考分布 |
+| `apurl/analysis.py`、`analysis_charts.py`、`zoom_view.py` | 原生分析、图表和缩放 |
+| `apurl/file_actions.py` | 定位文件、完整长图保存 |
+| `apurl/importer.py`、`audit.py`、`audit_dialog.py` | JSON 适配和本地核验 |
+| `apurl/characters.py`、`banners.py`、`resources.py`、`online_resources.py` | 角色规则与公共资料分发 |
+| `apurl/gui.py`、`dialogs.py`、`cli.py` | 主窗口、对话框和命令行 |
+| `scripts/` | 头像获取、资料发布、运行时图标工具 |
+| `tests/` | 自动回归测试 |
+
+### 命令行示例
+
+```powershell
+.\.venv\Scripts\python.exe run.py gui
+.\.venv\Scripts\python.exe run.py gui --data D:\AP-Url-Data
+.\.venv\Scripts\python.exe run.py capture --pool 弦定观测
+.\.venv\Scripts\python.exe run.py capture --pool 弦定观测 --full-rescan
+.\.venv\Scripts\python.exe run.py capture --dry-run --debug shots
+.\.venv\Scripts\python.exe run.py parse screenshot.png --out out.json
+.\.venv\Scripts\python.exe run.py report --in data/records.123456789.json --out data/report.html
+.\.venv\Scripts\python.exe run.py state --uid 123456789
+```
+
+`--full-rescan` 是主动核验后的校准选项，不是解决所有差异的默认操作。离线解析单张截图不等于确认完整抽卡顺序。
 
 ## 已知限制
 
-- 记录只保留**最近 6 个月**，超期滚出窗口；超过 6 个月没导入时会退化成全量扫描（不影响已有数据）；
-- 最近 **1 小时**的抽卡还不会出现在列表里（游戏侧延迟），属正常现象；
-- 需要游戏在前台、UI 未被遮挡；分辨率改变不需要改配置，但**窗口被大幅缩放**时表头可能识别不到，此时会退回兜底列比例；
-- 模拟点击属于 UI 自动化，是否被反作弊判定由游戏方决定，**自担风险**；`--dry-run` 模式下完全不点击。
+- OCR 和五星识别仍可能出错；程序优先拒绝有疑问的顺序，不应强行凑到某个总数。
+- 尚未采到、已从游戏窗口过期且本地没有保存的记录，无法凭空恢复。
+- 最早一段只能说明已保存历史范围内的消耗；缺少更早记录时不能证明真实第一次出金抽数。
+- 纯 JSON 的时间、星级和顺序来自输入文件，不是游戏唯一记录 ID。
+- 自动点击需要前台游戏；采集期间不要用鼠标操作其它窗口。
+- 全屏、驱动、HDR、窗口遮挡或 UI 更新可能影响捕获和定位，异常时查看停止原因与逐页日志。
 
-## 目录
+## 许可与素材
 
-```
-apurl/
-  models.py    数据类：Record / Page / 五个分类
-  dicts.py     卡池·分类·道具词典 + 有限集合纠错
-  layout.py    面板检测 / 表头反推列中心 / 行聚类
-  ocr.py       PP-OCR 封装（懒加载）
-  parser.py    归一化 / 星级判定 / 单页解析 / UID 识别
-  store.py     计数配额去重 / state / 导出
-  capture.py   窗口定位 / 截屏 / 点击 / 前台切换（含 DPI 感知）
-  walker.py    翻页与切池状态机
-  session.py   采集流程（自动/手动两种模式，与 UI 无关）
-  report.py    统计 + 分析页渲染
-  gui.py       PySide6 + QFluentWidgets 界面
-  cli.py       命令行入口
-  templates/report.html   分析页模板
-data/
-  mappings.json   卡池 / 分类 / 道具 种子词典
-  avatars.json    名字 → 头像文件 / wiki 链接
-  avatars/        头像缓存（脚本抓的，不进 git）
-  banners.json    限定角色名单（界面上勾选，不进 git）
-  learned_names.json  运行时学习到的新名字（可选）
-  records.json    抽卡记录
-  state.json      导入进度
-  report.html     分析页（运行时生成）
-assets/
-  icon.ico        exe 图标（两个 exe 都用它：build_launcher.ps1 / make_runtime.ps1）
-scripts/
-  fetch_avatars.py   抓角色头像
-  set_exe_icon.py    把 icon.ico 写进 runtime\AP-Url.exe 的 PE 资源
-runtime/          解释器改名副本 + dll（make_runtime.ps1 生成，不进 git，约 7 MB）
-run.py            免安装入口（启动器就是跑它）
-launcher.cs       启动器源码
-build_launcher.ps1  编译启动器
-make_runtime.ps1    生成 runtime\（进程名 + exe 图标都靠它）
-requirements.txt  依赖（读屏 + OCR + 界面一次装完）
-```
+项目代码见 [MIT License](LICENSE)。独立发行版中的第三方组件保留各自许可，包内包含 `THIRD_PARTY_NOTICES.txt` 和 `licenses/`；其中 QFluentWidgets 使用 GPLv3，分发时还需遵循其许可并提供对应源码。角色图片与 Wiki 内容来自相应权利方，头像索引保留来源链接；代码许可不代表拥有这些图片的权利。
 
-## 免责
-
-仅供查询**自己的**抽卡记录。数据只存本地，不上传任何服务器。模拟点击的风险自担。请遵守游戏用户协议。
+本工具用于查询自己的观测记录，不代替游戏官方历史。个人记录与导出的图片由用户自行保管。

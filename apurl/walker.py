@@ -179,7 +179,7 @@ class Walker:
 
         prev_fp: list[str] | None = None
         prev_position = None
-        retried = False
+        unchanged_reads = 0
         visited = set()
         expected_total = None
         complete_rows = True
@@ -210,17 +210,31 @@ class Walker:
 
             position = meta.get("page_position")
             self.log(f"  页码 {position or '未读到'} · {len(page.rows)} 行 · OCR {meta.get('ocr_seconds', 0):.2f}s")
+            valid_positions = bool(position) and (len(page.rows) == 5 if position and position[0] < position[1] else 1 <= len(page.rows) <= 5)
+            if any(r.gold_conflict for r in page.rows):
+                self.log('  五星文字与金色背景判定冲突，不接收该页，避免改变出金间隔。')
+                reason = 'gold_conflict'
+                break
+            for i, record in enumerate(page.rows, 1):
+                record.position_verified = valid_positions
+                if valid_positions:
+                    record.page, record.row = position[0], i
+            if rows and any(r.time > rows[-1].time for r in page.rows):
+                self.log('  记录时间顺序异常，停止接收，避免错误对齐抽卡顺序。')
+                reason = 'time_order_changed'
+                break
 
             fp = [r.fingerprint for r in page.rows]
-            # 1) 和上一页一样：多半是第一次点击被系统吃掉（用来激活窗口），补点一次
+            # 同页可能是动画/网络尚未完成：只重新取帧，不能盲目补点而跳过中间页。
             unchanged = position == prev_position if position and prev_position else prev_fp == fp
             if prev_fp is not None and unchanged:
-                if not retried and not dry_run:
-                    retried = True
-                    self.log("  这一页和上一页完全一样，补点一次右箭头")
-                    self.ensure_foreground()
-                    self.click_rel(panel, *self.geom["next_btn"])
-                    time.sleep(self.page_delay + 0.25)
+                if unchanged_reads < 2 and not dry_run:
+                    unchanged_reads += 1
+                    self.log(f"  页码尚未变化，第 {unchanged_reads}/2 次等待重读，不重复点击右箭头")
+                    if self.stop_event is not None:
+                        self.stop_event.wait(max(.25, self.page_delay))
+                    else:
+                        time.sleep(max(.25, self.page_delay))
                     p -= 1
                     img, panel = self.frame()
                     if panel is None:
@@ -230,8 +244,23 @@ class Walker:
                 # 没翻动也可能是点击被拦截，不能宣称扫完。
                 reason = "page_not_changed"
                 break
+            if position and prev_position and (position[1] != prev_position[1] or position[0] != prev_position[0] + 1):
+                self.log(f"  页码不连续：{prev_position} → {position}，停止接收该页；本池未完成，不允许校准覆盖")
+                reason = 'page_gap'
+                break
             # 2) 命中旧记录头部 → 到重叠边界
-            if old_fps[:len(fp)] == fp:
+            combined = rows + page.rows
+            signatures = [r.fingerprint for r in combined]
+            overlap_found = any(
+                len(signatures[offset:]) >= min(5, len(old_fps))
+                and old_fps[:len(signatures[offset:])] == signatures[offset:]
+                and len({r.time for r in combined[offset:]}) >= 2
+                for offset in range(len(signatures))
+            ) if old_fps else False
+            if overlap_found:
+                if not valid_positions:
+                    reason = 'incomplete_scan'
+                    break
                 reason = "overlap"
                 rows.extend(page.rows)      # 这一页仍并入（不足一页的新记录在这里）
                 break
@@ -246,7 +275,7 @@ class Walker:
             complete_rows = complete_rows and all(r.time for r in page.rows)
             prev_fp = fp
             prev_position = position
-            retried = False
+            unchanged_reads = 0
 
             if self.stop_event is not None and self.stop_event.is_set():
                 reason = "user_stop"
@@ -254,7 +283,12 @@ class Walker:
 
             if position and position[0] == position[1]:
                 full_scan = complete_rows and expected_total == position[1] and visited == set(range(1, position[1] + 1))
-                reason = "last_page"
+                if full_scan:
+                    reason = 'last_page'
+                else:
+                    missing = sorted(set(range(1, position[1] + 1)) - visited)
+                    self.log(f'  已到末页但扫描不完整：缺页 {missing or "无"}，行数/时间完整性 {complete_rows}；不允许校准覆盖')
+                    reason = 'incomplete_scan'
                 break
 
             if p >= self.max_pages:

@@ -1,7 +1,6 @@
-"""去重 / 增量合并 / state / 导出。
+"""已核验 OCR 按位置/顺序对齐；名称纠错不增加抽数，滚动窗口不删除档案。
 
-去重不能用时间：一次十连的 5 条时间戳完全相同，时间做不了边界。
-这里用「序列尾部对齐」：本次扫到的序列尾部，必然与已有序列的头部重合。
+JSON 与旧低层入口仍兼容指纹计数，但不会凭该计数把旧 OCR 标记为顺序可信。
 """
 from __future__ import annotations
 
@@ -82,25 +81,61 @@ class Store:
         return result
 
     def reconcile_pool(self, old: list[dict], new: list[Record], pool: str):
-        """连续完整扫描覆盖的时间区间以本次页面为准；保留区间外历史和 JSON 新增。"""
+        """已核验档案按结束点对齐并保留旧序号；首次主动校准旧格式才处理时间范围。"""
         from collections import Counter
         if not new or any(not r.time for r in new):
             raise ValueError("完整校准需要每条记录均有有效时间")
+        old_pool = [r for r in old if r.get('pool_category') == pool]
+        if old_pool and all(r.get('draw_index') for r in old_pool) and all(r.position_verified for r in new):
+            from .draw_sequence import aligned_increment
+            fresh, updates = aligned_increment(old_pool, new, complete_window=True)
+            corrected = sum(any(row.get(key) != previous.get(key) for key in ('name', 'stars', 'type'))
+                            for previous in old_pool if (row := updates.get(previous['draw_index'])) is not None)
+            # 当前窗口仅是历史的一段；未出现的更老序号全部保留，含窗口边界同一分钟的记录。
+            retained = [updates.get(r.get('draw_index'), r) if r.get('pool_category') == pool else r for r in old]
+            return fresh + retained, len(fresh), corrected
         low, high = min(r.time for r in new), max(r.time for r in new)
         previous = [r for r in old if r.get("pool_category") == pool and low <= r.get("time", "") <= high]
         retained = [r for r in old if r not in previous]
-        manual = [r for r in previous if r.get("source") == "json"]
+        manual = [dict(r) for r in previous if r.get("source") == "json"]
+        sequenced = bool(new) and all(r.position_verified for r in new)
+        if sequenced:
+            from .draw_sequence import validate_positions, rank, SequenceConflict
+            validate_positions(new)
+            if old_pool:
+                from datetime import timedelta, timezone
+                cutoff = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None) - timedelta(days=180)
+                if datetime.strptime(low, '%Y-%m-%d %H:%M') <= cutoff + timedelta(days=1):
+                    raise SequenceConflict('旧档案没有可信序号，当前扫描接近180天截断边界，不能按时间覆盖旧记录。请先核验断档。')
+            if rank(new[0]) != 1:
+                raise SequenceConflict('完整校准未从第1页开始，不能建立抽卡序号。')
+            older = [r for r in old if r.get('pool_category') == pool and r.get('time', '') < low]
+            base = max((int(r.get('draw_index', 0)) for r in older), default=0) or len(older)
+            trusted = {r['draw_index']: r for r in old if r.get('pool_category') == pool and r.get('draw_index')}
+            for i, row in enumerate(new):
+                row.draw_index = base + len(new) - i
+                known = trusted.get(row.draw_index)
+                if known and (known.get('time') != row.time or (known.get('stars') == 5) != (row.stars == 5)):
+                    raise SequenceConflict('已确认的抽卡序号或五星位置与新扫描冲突，本池不覆盖，请复核五星所在页。')
+                if known and row.suspect and not known.get('suspect'):
+                    row.name = known['name']
         budget = Counter(self._fp(r) for r in manual)
         snapshot = []
         for r in new:
             if budget[r.fingerprint]:
                 budget[r.fingerprint] -= 1
+                if sequenced:
+                    manual_matches = [item for item in manual if self._fp(item) == r.fingerprint and not item.get('_snapshot_matched')]
+                    if manual_matches:
+                        manual_matches[0].update(draw_index=r.draw_index, position_verified=True, _snapshot_matched=True)
             else:
                 snapshot.append(r.to_dict())
         old_budget = Counter(self._fp(r) for r in previous)
         new_budget = Counter(r.fingerprint for r in new)
         added = sum((new_budget - old_budget).values())
         removed = sum((old_budget - new_budget).values())
+        for item in manual:
+            item.pop('_snapshot_matched', None)
         return snapshot + manual + retained, added, removed
 
     def load_state(self, uid: str = "") -> dict:
@@ -128,17 +163,22 @@ class Store:
         return f'{r.get("time","")}|{r.get("type","")}|{r.get("name","")}|{r.get("stars",0)}'
 
     def merge_pool(self, old: list[dict], new: list[Record], pool: str) -> tuple[list[dict], int, bool]:
-        """把该池新扫到的记录并进旧列表。
+        """已核验 OCR 按唯一序列对齐，只更新原位置属性和追加真正的新前缀。
 
-        用**计数配额**而不是序列对齐：一次十连的 5 条时间戳完全相同，key 会撞，
-        所以按 fingerprint 的出现次数对齐——旧数据里有 n 条，就只放行超出 n 的部分。
-
-        好处是用户来回翻页、重复抓同一页都不会产生重复记录。
-        返回 (合并后的列表, 新增条数, 是否与旧数据发生了重叠)。
+        外部 JSON/无位置旧入口保留计数配额兼容；不把它提升为可信 OCR 顺序。
+        返回 (合并后的列表, 新增条数, 是否重叠)。
         """
         from collections import Counter
 
         old_pool = [r for r in old if r.get("pool_category") == pool]
+        if any(r.get('draw_index') for r in old_pool) and any(r.source == 'ocr' for r in new) and not all(r.position_verified for r in new):
+            from .draw_sequence import SequenceConflict
+            raise SequenceConflict('新 OCR 缺少可靠位置，不修改已确认序号与出金间隔。请核验页面。')
+        if new and all(r.source == 'ocr' for r in new) and any(r.position_verified for r in new):
+            from .draw_sequence import aligned_increment
+            fresh, updates = aligned_increment(old_pool, new)
+            retained = [updates.get(r.get('draw_index'), r) if r.get('pool_category') == pool else r for r in old]
+            return fresh + retained, len(fresh), len(fresh) < len(new)
         budget = Counter(self._fp(r) for r in old_pool)
 
         fresh: list[Record] = []

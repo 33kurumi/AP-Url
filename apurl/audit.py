@@ -94,7 +94,17 @@ def inspect_history(doc: dict, data_dir, expected_counts=None) -> list[Finding]:
             actual = sum(isinstance(r, dict) and r.get('pool_category') == pool for r in doc['records'])
             if actual != count:
                 findings.append(Finding('扫描数量不一致', -1, f'{pool}：本地 {actual}，最近完整扫描 {count}',
-                                        '在采集页只选该池，勾选完整重扫并校准'))
+                                        '仅供核验：游戏只显示180天，本地可保留更早历史，数量不同不等于错误；不据此删除记录。'))
+    for pool in POOL_CATEGORIES:
+        group = [r for r in doc['records'] if isinstance(r, dict) and r.get('pool_category') == pool]
+        if any(r.get('source') == 'ocr' and not r.get('draw_index') for r in group):
+            findings.append(Finding('抽卡顺序待核验', -1, f'{pool} 旧 OCR 记录没有可靠抽卡序号',
+                                    '不据名称变体增加抽数。先核验疑似错字/重复，再由用户主动完整校准；180天以外历史保留。'))
+        indexed = [r for r in group if r.get('draw_index')]
+        numbers = sorted(r['draw_index'] for r in indexed)
+        if numbers and numbers != list(range(numbers[0], numbers[0] + len(numbers))):
+            findings.append(Finding('抽卡序号重复或缺口', -1, f'{pool} 抽卡顺序不连续，不能可靠计算跨缺口出金间隔',
+                                    '核对原始记录与备份；不自动补抽数或删除历史。'))
     return findings
 
 

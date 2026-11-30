@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QRectF
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPixmap, QPen
 from PySide6.QtWidgets import (
     QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QPushButton, QScrollArea, QStackedWidget, QTabBar, QTableWidget,
@@ -19,6 +19,8 @@ from .report import build_stats, load_avatars
 from .store import Store
 from qfluentwidgets import FlowLayout
 from .analysis_charts import DistributionChart, ActivityChart
+from .zoom_view import ZoomScrollArea
+from .file_actions import reveal_file, save_widget_png
 
 GOLD = "#f5c766"
 DIM = "#8f9bbf"
@@ -29,10 +31,31 @@ class ScrollTabBar(QTabBar):
         event.ignore()  # 交给外层纵向滚动，不以滚轮切换卡池。
 
 
+class SoftComboBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor('#9aa9cc' if self.isEnabled() else '#5e6883'), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 17, self.height() / 2
+        arrow = QPainterPath()
+        arrow.moveTo(x - 4, y - 2)
+        arrow.lineTo(x, y + 2)
+        arrow.lineTo(x + 4, y - 2)
+        painter.drawPath(arrow)
+
+
 def dark_combo():
-    combo = QComboBox()
+    combo = SoftComboBox()
     combo.setItemDelegate(QStyledItemDelegate(combo))
-    combo.view().setStyleSheet('QAbstractItemView {background:#222940;color:#e7edff;selection-background-color:#665332;selection-color:white;border:1px solid #465174;}')
+    combo.setStyleSheet('''
+        QComboBox {background:#21283e;color:#cbd3ed;border:1px solid #2e3650;border-radius:10px;padding:7px 30px 7px 11px;}
+        QComboBox:hover {border-color:#46516d;}
+        QComboBox:focus {border-color:#81704a;}
+        QComboBox::drop-down {subcontrol-origin:padding;subcontrol-position:top right;width:26px;background:transparent;border:0;}
+        QComboBox::down-arrow {image:none;width:0;height:0;}
+    ''')
+    combo.view().setStyleSheet('QAbstractItemView {background:#222940;color:#e7edff;selection-background-color:#665332;selection-color:white;border:1px solid #343d58;outline:0;padding:4px;}')
     return combo
 
 
@@ -62,6 +85,11 @@ class PityBar(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        if self.count is None:
+            painter.fillRect(self.rect(), QColor('#30354c'))
+            painter.setPen(QColor('#b9c3df'))
+            painter.drawText(self.rect().adjusted(12, 0, 0, 0), Qt.AlignVCenter, '待完整校准')
+            return
         color = "#44bf83" if self.count < 45 else "#edbd46" if self.count < 65 else "#ef6268"
         width = min(self.width() - 2, max(6 if self.pending else 80,
                                        (self.width() - 2) * min(self.count / 80, 1)))
@@ -92,7 +120,7 @@ class PityBar(QWidget):
                          f"已垫 {self.count} 抽" if self.pending else f"{self.count} 抽")
 
 
-class AnalysisPage(QScrollArea):
+class AnalysisPage(ZoomScrollArea):
     def __init__(self, window):
         super().__init__()
         self.w = window
@@ -100,7 +128,7 @@ class AnalysisPage(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
         self.setStyleSheet("""
-            QScrollArea, QWidget#analysisBody { background:#101322; border:0; }
+            QGraphicsView, QWidget#analysisBody { background:#101322; border:0; }
             QFrame#panel { background:#191e33;border:1px solid #30354c;border-radius:18px; }
             QFrame#hero { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #303459,stop:1 #191c30);
                            border:1px solid #706044;border-radius:22px; }
@@ -117,6 +145,8 @@ class AnalysisPage(QScrollArea):
         """)
         self.body = QWidget()
         self.body.setObjectName("analysisBody")
+        # 嵌入图形代理后，内容不再继承视图的样式，必须显式保留深色主题。
+        self.body.setStyleSheet(self.styleSheet())
         self.layout = QVBoxLayout(self.body)
         self.layout.setContentsMargins(26, 24, 26, 30)
         self.layout.setSpacing(16)
@@ -124,11 +154,50 @@ class AnalysisPage(QScrollArea):
         self.mode = 0
         self.pool_index = 0
         self.stats = {}
+        self._restoring_zoom = True
+        preferences = self._preferences()
         try:
-            self.row_detail = max(0, min(2, int(json.loads((Path(self.w.data_dir) / 'ui_preferences.json').read_text('utf-8')).get('row_detail', 0))))
+            self.row_detail = max(0, min(2, int(preferences.get('row_detail', 0))))
         except (OSError, ValueError, TypeError):
             self.row_detail = 0
+        self.zoomChanged.connect(self._zoom_changed)
         self.refresh()
+        try:
+            self.set_zoom(float(preferences.get('zoom', 1)))
+        except (ValueError, TypeError):
+            pass
+        self._restoring_zoom = False
+
+    def _preferences(self):
+        try:
+            value = json.loads((Path(self.w.data_dir) / 'ui_preferences.json').read_text('utf-8'))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_preferences(self, **changes):
+        path = Path(self.w.data_dir) / 'ui_preferences.json'
+        value = self._preferences()
+        value.update(changes)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding='utf-8')
+
+    def _zoom_changed(self, value):
+        if hasattr(self, 'zoom_badge'):
+            self.zoom_badge.setText(f'{round(value * 100)}%')
+        if not self._restoring_zoom:
+            self._save_preferences(zoom=value)
+
+    def _notify(self, text, error=False):
+        if hasattr(self.w, '_toast'):
+            self.w._toast(text, error=error)
+
+    def locate_data_file(self):
+        try:
+            return reveal_file(Store(self.w.data_dir).records_path(self.w.uid))
+        except (OSError, ValueError) as exc:
+            self._notify(str(exc), error=True)
+            return None
 
     def avatar(self, name, size=54):
         widget = label((name or "?")[:1], max(18, size // 3), GOLD, True)
@@ -183,6 +252,30 @@ class AnalysisPage(QScrollArea):
         refresh.clicked.connect(lambda: self.refresh())
         row.addWidget(refresh)
         self.layout.addWidget(head)
+        tools = QWidget()
+        controls = QHBoxLayout(tools)
+        controls.setContentsMargins(0, 0, 0, 0)
+        locate = QPushButton('定位数据文件')
+        locate.clicked.connect(self.locate_data_file)
+        controls.addWidget(locate)
+        export = QPushButton('导出五池长图')
+        export.setEnabled(not self.stats.get('empty'))
+        export.clicked.connect(self.export_pool_image)
+        controls.addWidget(export)
+        controls.addStretch()
+        minus = QPushButton('−')
+        minus.setToolTip('缩小页面（Ctrl＋滚轮向下）')
+        minus.clicked.connect(lambda: self.set_zoom(self.zoom_factor - .1))
+        controls.addWidget(minus)
+        self.zoom_badge = QPushButton(f'{round(self.zoom_factor * 100)}%')
+        self.zoom_badge.setToolTip('点击或按 Ctrl＋0 恢复 100%')
+        self.zoom_badge.clicked.connect(lambda: self.set_zoom(1))
+        controls.addWidget(self.zoom_badge)
+        plus = QPushButton('+')
+        plus.setToolTip('放大页面（Ctrl＋滚轮向上）')
+        plus.clicked.connect(lambda: self.set_zoom(self.zoom_factor + .1))
+        controls.addWidget(plus)
+        self.layout.addWidget(tools)
         if self.stats.get("empty"):
             box, layout = panel()
             layout.addWidget(label('档案暂时无法读取' if self.load_error else "还没有观测记录", 26, GOLD, True))
@@ -194,6 +287,10 @@ class AnalysisPage(QScrollArea):
             self.layout.addStretch()
             return
         self.layout.addWidget(self._hero())
+        if self.stats.get('unverified_pools'):
+            notice = label('以下旧 OCR 档案尚无可靠抽卡序号，出金间隔暂不显示：' + '、'.join(self.stats['unverified_pools']) + '。请完整重扫校准；当前记录条数仅表示档案条数。', 12, GOLD)
+            notice.setWordWrap(True)
+            self.layout.addWidget(notice)
         modes = QWidget()
         buttons = QHBoxLayout(modes)
         buttons.setContentsMargins(0, 0, 0, 0)
@@ -221,8 +318,7 @@ class AnalysisPage(QScrollArea):
 
     def _detail_changed(self, index):
         self.row_detail = index
-        path = Path(self.w.data_dir) / 'ui_preferences.json'
-        path.write_text(json.dumps({'row_detail': index}), encoding='utf-8')
+        self._save_preferences(row_detail=index)
         if not self.stats.get('empty'):
             self._mode_changed(self.mode)
 
@@ -241,6 +337,7 @@ class AnalysisPage(QScrollArea):
         self.stack.setCurrentIndex(index)
         self.stack.updateGeometry()
         self.layout.invalidate()
+        self.sync_content()
 
     def _hero(self):
         box, layout = panel("hero")
@@ -263,12 +360,12 @@ class AnalysisPage(QScrollArea):
             line.addStretch()
             main.addLayout(line)
         top.addLayout(main, 1)
-        latest = QVBoxLayout()
-        name = self.stats["fives"][-1]["name"] if self.stats["fives"] else "?"
-        latest.addWidget(self.avatar(name, 106), 0, Qt.AlignCenter)
-        latest.addWidget(label("最新五星", 14, GOLD), 0, Qt.AlignCenter)
-        latest.addWidget(label(name if name != "?" else "尚未出金", 16, bold=True), 0, Qt.AlignCenter)
-        latest.addStretch()
+        latest = QHBoxLayout()
+        latest.setSpacing(18)
+        up = next((f for f in reversed(self.stats['fives']) if f['pool'] in ('弦定观测', '羁点观测')), None)
+        standard = next((f for f in reversed(self.stats['fives']) if f['pool'] in ('角色常驻', '灵子常驻', '新手观测')), None)
+        latest.addWidget(self._latest_tile('最新 UP', up, 'latestUp'))
+        latest.addWidget(self._latest_tile('最新常驻', standard, 'latestStandard'))
         top.addLayout(latest)
         layout.addLayout(top)
         per_pool = QHBoxLayout()
@@ -288,6 +385,24 @@ class AnalysisPage(QScrollArea):
             per_pool.addLayout(cell)
         layout.addLayout(per_pool)
         return box
+
+    def _latest_tile(self, title, five, object_name):
+        tile = QWidget()
+        tile.setObjectName(object_name)
+        tile.setFixedWidth(140)
+        layout = QVBoxLayout(tile)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        name = five['name'] if five else '?'
+        layout.addWidget(self.avatar(name, 106), 0, Qt.AlignCenter)
+        layout.addWidget(label(title, 14, GOLD), 0, Qt.AlignCenter)
+        caption = label(name if five else '暂无记录', 16, bold=True)
+        caption.setWordWrap(True)
+        caption.setAlignment(Qt.AlignCenter)
+        layout.addWidget(caption)
+        layout.addStretch()
+        tile.setToolTip(f'{five["pool"]} · {five["time"]}' if five else '当前档案没有这类五星记录')
+        return tile
 
     def _summary(self):
         page = QWidget()
@@ -392,14 +507,14 @@ class AnalysisPage(QScrollArea):
             header = QHBoxLayout()
             avg = p.get('avg_pity', 0)
             from .report import _grade
-            grade = _grade(avg)[0] if p.get('five') else '欧非守恒'
+            grade = '待校准' if p and not p.get('sequence_verified', True) else _grade(avg)[0] if p.get('five') else '欧非守恒'
             badge = label(grade, 17, '#332607', True)
             badge.setStyleSheet(badge.styleSheet() + 'background:#efbf61;border-radius:12px;padding:8px 12px;')
             header.addWidget(badge)
             header.addWidget(label(category, 16, bold=True))
             header.addStretch(1)
             for value, title in [(p.get('pulls', 0), '总抽数'),
-                                 (f'{avg:.1f} 抽' if p.get('five') else '—', '每金花费'),
+                                 (f'{avg:.1f} 抽' if p.get('five') and p.get('sequence_verified', True) else '—', '每金花费'),
                                  (p.get('five', 0), '五星数')]:
                 cell = QVBoxLayout()
                 cell.addWidget(label(value, 24, GOLD, True), 0, Qt.AlignCenter)
@@ -411,10 +526,11 @@ class AnalysisPage(QScrollArea):
             flow.setContentsMargins(0, 0, 0, 0)
             flow.setHorizontalSpacing(9)
             flow.setVerticalSpacing(10)
-            flow.addWidget(self._portrait_tile('?', f'垫{p.get("current_pity", 0)}', '当前已垫抽数'))
+            pending = p.get('current_pity', 0)
+            flow.addWidget(self._portrait_tile('?', f'垫{pending}' if pending is not None else '待校准', '当前已垫抽数'))
             for five in reversed(self.stats['fives']):
                 if five['pool'] == category:
-                    flow.addWidget(self._portrait_tile(five['name'], str(five['pity']),
+                    flow.addWidget(self._portrait_tile(five['name'], str(five['pity']) if five['pity'] is not None else '待校准',
                                                       f'{five["name"]} · {five["pity"]} 抽 · {five["time"]}'))
             content.addWidget(flow_body)
             layout.addWidget(section)
@@ -465,7 +581,7 @@ class AnalysisPage(QScrollArea):
         for index, p in enumerate(pools):
             for col, value in enumerate(['武器常驻' if p['name'] == '灵子常驻' else p['name'], p['pulls'], p['five'], p['four'],
                                          p['avg_pity'] or '—', p['current_pity']]):
-                item = QTableWidgetItem(str(value))
+                item = QTableWidgetItem(str(value) if value is not None else '—')
                 item.setTextAlignment(Qt.AlignCenter)
                 table.setItem(index, col, item)
             table.setRowHeight(index, 42)
@@ -488,18 +604,77 @@ class AnalysisPage(QScrollArea):
         note.setWordWrap(True)
         layout.addWidget(note)
         self._stat_modules(layout)
+        layout.addWidget(self._pool_summaries())
+        return box
+
+    def _pool_summaries(self, exporting=False):
+        body = QWidget()
+        body.setObjectName('analysisBody' if exporting else 'poolSummaries')
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(22, 20, 22, 20) if exporting else layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        if exporting:
+            layout.addWidget(label('观测档案 · 五池抽卡总结', 24, GOLD, True))
+        by_name = {p['name']: p for p in self.stats['pools']}
         for category in POOL_CATEGORIES:
             summary, section = panel()
+            summary.setProperty('poolCategory', category)
             section.addWidget(label(category, 18, GOLD, True))
             pool = by_name.get(category, {})
             section.addWidget(label(f"共 {pool.get('pulls', 0)} 抽 · {pool.get('five', 0)} 金 · 平均出金 {pool.get('avg_pity') or '—'} 抽", 13, DIM))
             section.addWidget(self._pull_row('?', pool.get('current_pity', 0), pending=True,
-                                             four=pool.get('current_four_characters', {})))
+                                           four=pool.get('current_four_characters', {})))
             for five in reversed(self.stats['fives']):
                 if five['pool'] == category:
                     section.addWidget(self._pull_row(five['name'], five['pity'], five=five))
             layout.addWidget(summary)
-        return box
+        if exporting:
+            layout.addWidget(label('最新记录在上 · ' + str(self.stats.get('exported_at', '')), 11, DIM))
+        return body
+
+    def export_pool_image_to(self, destination, width=1100):
+        if self.stats.get('empty'):
+            raise ValueError('当前账号没有可导出的记录')
+        body = self._pool_summaries(exporting=True)
+        try:
+            body.setStyleSheet(self.styleSheet())
+            body.ensurePolished()
+            layout = body.layout()
+            width = max(int(width), body.minimumSizeHint().width())
+            body.resize(width, 1)
+            layout.activate()
+            height = max(layout.minimumSize().height(), layout.heightForWidth(width), layout.sizeHint().height())
+            body.resize(width, height)
+            layout.activate()
+            if body.height() != height:
+                raise ValueError('长图超过界面尺寸上限，无法完整导出')
+            return save_widget_png(body, destination)
+        finally:
+            body.hide()
+            body.deleteLater()
+
+    def export_pool_image(self):
+        from datetime import datetime
+        from PySide6.QtWidgets import QFileDialog, QApplication
+        if self.stats.get('empty'):
+            self._notify('当前账号没有可导出的记录', error=True)
+            return
+        folder = Path(self.w.data_dir) / 'exports'
+        folder.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, '导出五个卡池的完整长截图',
+            str(folder / f'gacha-pools-{datetime.now():%Y%m%d-%H%M%S}.png'), 'PNG 图片 (*.png)')
+        if not path:
+            return
+        if not path.lower().endswith('.png'):
+            path += '.png'
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = self.export_pool_image_to(path)
+            self._notify(f'已导出五池完整长图（{result["width"]}×{result["height"]}）：{path}')
+        except Exception as exc:
+            self._notify(f'长图导出失败：{exc}', error=True)
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _stat_modules(self, layout):
         insights = self.stats['insights']

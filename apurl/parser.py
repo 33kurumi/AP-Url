@@ -145,8 +145,10 @@ def parse_page(
     for idx, row in enumerate(rows, start=1):
         type_raw, name_raw, pool_raw, time_raw = row["cells"]
         name, stars = split_stars(name_raw)
+        color_stars = guess_stars_by_color(row_bg_color(panel_img, row['bbox']))
+        gold_conflict = color_stars == 5 and stars in (3, 4)
         if stars == 0:
-            stars = guess_stars_by_color(row_bg_color(panel_img, row["bbox"]))
+            stars = color_stars
         missing_stars = stars == 0
         if stars == 0:
             stars = 3   # 兜底，并在 suspect 里标出来
@@ -163,7 +165,7 @@ def parse_page(
                 break
         category = category or dic.fix_category(hint_category)
 
-        suspect = name_suspect or not time_fixed or missing_stars
+        suspect = name_suspect or not time_fixed or missing_stars or gold_conflict
         out.append(Record(
             pool_category=category,
             time=time_fixed,
@@ -175,6 +177,7 @@ def parse_page(
             row=idx,
             raw_name=name_raw.strip(),
             suspect=suspect,
+            gold_conflict=gold_conflict,
         ))
 
     if debug_dir:

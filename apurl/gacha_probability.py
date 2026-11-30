@@ -42,7 +42,7 @@ def mean_pity(rule):
 
 
 def gold_distribution(fives):
-    eligible = [f for f in fives if f.get('pool') in RULES]
+    eligible = [f for f in fives if f.get('pool') in RULES and f.get('pity') is not None]
     values = [f['pity'] for f in eligible]
     step = max(10, math.ceil(max(values, default=0) / 90) * 10)
     counts = Counter(RULES[f['pool']] for f in eligible)

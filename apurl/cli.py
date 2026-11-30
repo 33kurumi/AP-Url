@@ -118,6 +118,8 @@ def cmd_capture(args):
     from .walker import Walker
 
     cfg = load_config(args.config)
+    if getattr(args, 'full_rescan', False):
+        cfg['full_rescan'] = True
     cfg.setdefault("debug_dir", args.debug or "")
     if args.pages:
         cfg["max_pages"] = args.pages
@@ -143,6 +145,8 @@ def cmd_capture(args):
     old_fps: dict[str, list[str]] = {}
     for r in doc.get("records", []):
         old_fps.setdefault(r.get("pool_category", ""), []).append(Store._fp(r))
+    if cfg.get('full_rescan'):
+        old_fps = {}
 
     rows_by_pool, full, reasons = walker.scan_all(old_fps, pools=pools, dry_run=args.dry_run)
 
@@ -154,7 +158,16 @@ def cmd_capture(args):
         print("dry-run：不写文件")
         return 0
 
-    result = store.apply(doc, rows_by_pool, uid=args.uid, full_scan_pools=full)
+    safe_rows = {}
+    for cat, rows in rows_by_pool.items():
+        previous = [r for r in doc.get('records', []) if r.get('pool_category') == cat]
+        if previous and any(not r.get('draw_index') for r in previous) and not cfg.get('full_rescan'):
+            print(f'  {cat}: 旧档案顺序待核验，不按当前180天窗口自动覆盖；核验后使用 --full-rescan')
+        elif cat in full or reasons.get(cat) in {'overlap', 'user_stop'}:
+            safe_rows[cat] = rows
+        else:
+            print(f'  {cat}: 扫描未完成，本次结果不合并旧档案（详见停止原因）')
+    result = store.apply(doc, safe_rows, uid=args.uid, full_scan_pools=full)
     store.save(result["doc"], args.uid)
 
     from datetime import datetime
@@ -246,6 +259,7 @@ def main(argv=None):
     p2.add_argument("--config", default="", help="配置文件")
     p2.add_argument("--debug", default="", help="调试图目录")
     p2.add_argument("--dry-run", action="store_true", help="只截图不点击、不写文件")
+    p2.add_argument('--full-rescan', action='store_true', help='主动完整校准旧档案；不因窗口数量差异自动触发')
     common(p2)
     p2.set_defaults(func=cmd_capture)
 

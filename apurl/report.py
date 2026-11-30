@@ -5,6 +5,7 @@ import json
 from collections import OrderedDict, Counter
 from datetime import date, timedelta
 from pathlib import Path
+import heapq
 
 TEMPLATE = Path(__file__).resolve().parent / "templates" / "report.html"
 
@@ -38,6 +39,22 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
     ordered = [r for _, r in sorted(enumerate(records), key=lambda item: (
         item[1].get("time", ""), -int(item[1].get("page", 0) or 0),
         -int(item[1].get("row", 0) or 0), -item[0]))]
+    grouped = OrderedDict()
+    for record in ordered:
+        grouped.setdefault(record.get('pool_category') or '未知', []).append(record)
+    verified = {}
+    numbered = {}
+    last_gold_index = {}
+    for category, group in grouped.items():
+        indices = sorted(int(r.get('draw_index', 0)) for r in group)
+        sequenced = bool(indices) and indices[0] > 0 and indices == list(range(indices[0], indices[0] + len(indices)))
+        verified[category] = sequenced or not any(r.get('source') == 'ocr' for r in group)
+        numbered[category] = sequenced
+        if sequenced:
+            group.sort(key=lambda r: r['draw_index'])
+            last_gold_index[category] = group[0]['draw_index'] - 1
+    # 各池内部以抽卡序号排序；跨池仍按时间合并，名称纠错不改变五星先后顺序。
+    ordered = list(heapq.merge(*grouped.values(), key=lambda r: r.get('time', '')))
 
     counters: dict[str, int] = {}
     fives: list[dict] = []
@@ -52,13 +69,18 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
         stars = int(r.get("stars", 0) or 0)
         if stars == 5:
             p["five"] += 1
+            pity = counters[pool] if verified[pool] else None
+            if numbered[pool]:
+                pity = r['draw_index'] - last_gold_index[pool]
+                last_gold_index[pool] = r['draw_index']
             name = r.get("name", "")
             classification, hit, off = classify_event(name, pool, r.get('pool_name', ''), r.get('time', ''), policy, lim)
             fives.append({
                 "name": name,
                 "time": r.get("time", ""),
                 "pool": pool,
-                "pity": counters[pool],
+                "pity": pity,
+                "pity_verified": verified[pool],
                 "index": len(fives) + 1,
                 "type": r.get("type", ""),
                 "pos": p["pulls"],
@@ -83,18 +105,26 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
         if s in stars_count:
             stars_count[s] += 1
 
-    average_fives = [f for f in fives if f['pool'] != '新手观测']
+    average_fives = [f for f in fives if f['pool'] != '新手观测' and f['pity'] is not None]
     avg = sum(f['pity'] for f in average_fives) / len(average_fives) if average_fives else 0.0
-    grade_name, grade_color = _grade(avg) if average_fives else ("数据太少", "#8fd6ff")
+    average_pending = any(f['pool'] != '新手观测' and f['pity'] is None for f in fives)
+    if average_pending:
+        avg = 0.0
+    grade_name, grade_color = _grade(avg) if average_fives else ("待完整校准" if any(not v for v in verified.values()) else "数据太少", "#8fd6ff")
+    if average_pending:
+        grade_name, grade_color = '待完整校准', '#8fd6ff'
 
     up = sum(1 for f in fives if f["limited"])
     off = sum(1 for f in fives if f["off"])
     judged = up + off
 
     for p in pools.values():
-        completed = [f["pity"] for f in fives if f["pool"] == p["name"]]
+        completed = [f["pity"] for f in fives if f["pool"] == p["name"] and f['pity'] is not None]
         p["avg_pity"] = round(sum(completed) / len(completed), 1) if completed else 0.0
-        p["current_pity"] = counters[p["name"]]
+        p['sequence_verified'] = verified[p['name']]
+        p["current_pity"] = counters[p["name"]] if verified[p['name']] else None
+        if numbered[p['name']]:
+            p['current_pity'] = grouped[p['name']][-1]['draw_index'] - last_gold_index[p['name']]
         p['current_four_characters'] = four_counts.get(p['name'], {})
         p["rate"] = round(p["five"] / p["pulls"] * 100, 1) if p["pulls"] else 0.0
 
@@ -121,9 +151,10 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
     seen_pool = set()
     close_golds = 0
     for f in fives:
-        if f['pool'] in seen_pool and f['pity'] <= 10:
+        if f['pool'] in seen_pool and f['pity'] is not None and f['pity'] <= 10:
             close_golds += 1
         seen_pool.add(f['pool'])
+    intervals_pending = any(f['pity'] is None for f in fives)
 
     return {
         "empty": False,
@@ -146,20 +177,21 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
             "avg_pity": round(avg, 1),
             "avg_pity_samples": len(average_fives),
             "five_rate": round(five_n / pulls * 100, 2) if pulls else 0.0,
-            "max_pity": max((f["pity"] for f in fives), default=0),
+            "max_pity": 0 if intervals_pending else max((f["pity"] for f in fives), default=0),
             "grade": grade_name,
             "grade_color": grade_color,
         },
         "pools": list(pools.values()),
+        'unverified_pools': [name for name, status in verified.items() if not status],
         "fives": fives,
         "range": {
             "first": ordered[0].get("time", ""),
             "last": ordered[-1].get("time", ""),
         },
-        "bars": [{"index": f["index"], "pity": f["pity"], "name": f["name"]} for f in fives],
+        "bars": [{"index": f["index"], "pity": f["pity"], "name": f["name"]} for f in fives if f['pity'] is not None],
         "insights": {
-            'fastest': min((f['pity'] for f in fives), default=None),
-            'longest': max((f['pity'] for f in fives), default=None),
+            'fastest': None if intervals_pending else min((f['pity'] for f in fives), default=None),
+            'longest': None if intervals_pending else max((f['pity'] for f in fives), default=None),
             'four_interval': round(pulls / stars_count['4'], 1) if stars_count['4'] else None,
             'close_golds': close_golds,
             'common_four': common_four.most_common(),

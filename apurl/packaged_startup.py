@@ -1,0 +1,180 @@
+"""Frozen startup, elevation and an isolated, non-capturing bundle diagnostic."""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import traceback
+
+
+def request_elevation(arguments):
+    """Return None if already elevated, otherwise the relaunch result code."""
+    if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+        return None
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        return None
+    shell = ctypes.windll.shell32.ShellExecuteW
+    shell.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                      ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+    shell.restype = ctypes.c_void_p
+    # The elevated instance must unpack independently rather than inherit this
+    # unprivileged onefile process's temporary directory and bootloader state.
+    previous_reset = os.environ.get('PYINSTALLER_RESET_ENVIRONMENT')
+    os.environ['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    try:
+        result = shell(None, 'runas', sys.executable, subprocess.list2cmdline(arguments),
+                       str(Path(sys.executable).resolve().parent), 1)
+    finally:
+        if previous_reset is None:
+            os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
+        else:
+            os.environ['PYINSTALLER_RESET_ENVIRONMENT'] = previous_reset
+    code = int(result or 0)
+    if code > 32:
+        return 0
+    if code == 5:  # Includes a declined UAC prompt; leave without starting twice.
+        return 1223
+    raise OSError(code, 'Windows could not start the elevated application')
+
+
+def self_test(destination):
+    """No network, game input or personal records; all sample data is temporary."""
+    os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+    if sys.platform == 'win32':
+        ctypes.windll.kernel32.SetErrorMode(3)
+    result = {'ok': False, 'frozen': bool(getattr(sys, 'frozen', False)), 'checks': {}}
+    destination = Path(destination).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    def save():
+        destination.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    def require(condition, message):
+        if not condition:
+            raise RuntimeError(str(message))
+    result['stage'] = 'imports'
+    save()
+    try:
+        import importlib
+        from .paths import asset, data_dir
+        result['data_directory'] = str(data_dir())
+        origins = {}
+        for name in ['numpy', 'cv2', 'onnxruntime', 'rapidocr_onnxruntime', 'PySide6',
+                     'qfluentwidgets', 'qframelesswindow', 'dxcam', 'mss', 'win32api',
+                     'win32gui', 'pyautogui', 'yaml']:
+            result['stage'] = 'import ' + name
+            save()
+            module = importlib.import_module(name)
+            origins[name] = str(getattr(module, '__file__', ''))
+        if result['frozen']:
+            bundle = Path(sys._MEIPASS).resolve()
+            require(all(Path(p).resolve().is_relative_to(bundle) for p in origins.values()), origins)
+            require(data_dir() == Path(sys.executable).resolve().parent / 'data', 'incorrect user data path')
+        result['checks']['bundled_imports'] = origins
+        for relative in ['assets/icon.ico', 'data/mappings.json', 'data/characters.json',
+                         'data/avatars.json', 'apurl/templates/report.html', 'LICENSE',
+                         'THIRD_PARTY_NOTICES.txt']:
+            require(asset(relative).is_file(), relative)
+        result['checks']['resources'] = True
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPainter
+        from PySide6.QtWidgets import QApplication
+        from qfluentwidgets import setTheme, Theme
+        app = QApplication.instance() or QApplication([])
+        family = 'Microsoft YaHei UI'
+        font_path = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts' / 'msyh.ttc'
+        if font_path.is_file():
+            font_id = QFontDatabase.addApplicationFont(str(font_path))
+            families = QFontDatabase.applicationFontFamilies(font_id)
+            if families:
+                family = families[0]
+        app.setFont(QFont(family, 10))
+        setTheme(Theme.DARK)
+        require(not QIcon(str(asset('assets/icon.ico'))).isNull(), 'icon missing')
+        image = QImage(720, 100, QImage.Format_RGB888)
+        image.fill(QColor('white'))
+        painter = QPainter(image)
+        painter.setPen(QColor('black')); painter.setFont(QFont(family, 23))
+        painter.drawText(image.rect(), Qt.AlignCenter, '抽卡记录 2026-11-30 12:22')
+        painter.end()
+        image.save(str(destination.with_suffix('.input.png')))
+        import numpy as np
+        array = np.frombuffer(image.bits(), np.uint8).reshape(image.height(), image.bytesPerLine())
+        bgr = array[:, :image.width() * 3].reshape(image.height(), image.width(), 3)[:, :, ::-1].copy()
+        from .ocr import OcrEngine
+        result['stage'] = 'OCR inference'
+        save()
+        ocr = OcrEngine().run(bgr)
+        text = ''.join(item[1] for item in ocr)
+        require('2026' in text and '12' in text, text)
+        result['checks']['ocr'] = text
+
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .analysis import AnalysisPage
+        from .dialogs import CharacterDialog, JsonImportDialog
+        from .store import Store
+        from .characters import catalog
+        from .report import render
+        with tempfile.TemporaryDirectory(prefix='apurl-bundle-check-') as folder:
+            root = Path(folder)
+            rows = [dict(pool_category='弦定观测', time=f'2026-11-29 12:0{i}',
+                         name='涂山小玉' if i == 4 else '枫糖', stars=5 if i == 4 else 4,
+                         type='角色', source='json') for i in range(5)]
+            store = Store(root)
+            store.save({'uid': 'bundle-test', 'records': rows}, 'bundle-test')
+            store.save({'uid': 'bundle-test', 'records': rows}, 'bundle-test')
+            require(list((root / 'backups').glob('*.json')), 'backup missing')
+            result['stage'] = 'analysis views and export'
+            save()
+            page = AnalysisPage(SimpleNamespace(data_dir=root, uid='bundle-test', data=Mock()))
+            page.resize(1100, 800); page.show(); app.processEvents()
+            for mode in range(3):
+                page._mode_changed(mode)
+                app.processEvents()
+            page.set_zoom(.7); app.processEvents()
+            page.export_pool_image_to(root / 'summary.png')
+            require((root / 'summary.png').stat().st_size > 1000, 'empty PNG export')
+            require(len(catalog(root)) >= 24, 'incomplete public catalog')
+            require('涂山小玉' in render(store.load('bundle-test'), root), 'HTML template missing')
+            for dialog in [CharacterDialog(root), JsonImportDialog(root, 'bundle-test')]:
+                dialog.close(); dialog.deleteLater()
+            page.close(); page.deleteLater(); app.processEvents()
+        result['checks']['analysis_dialogs_export_backup'] = True
+        result['ok'] = True
+        result['stage'] = 'complete'
+    except Exception:
+        result['error'] = traceback.format_exc()
+    destination.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    return 0 if result['ok'] else 1
+
+
+def main():
+    arguments = sys.argv[1:]
+    # The explicit diagnostic only exercises local dummy data, so needs no UAC.
+    if arguments[:1] == ['--self-test']:
+        if len(arguments) != 2:
+            return 2
+        return self_test(arguments[1])
+    try:
+        elevated = request_elevation(arguments)
+        if elevated is not None:
+            return elevated
+        from .cli import main as cli_main
+        return cli_main(arguments)
+    except Exception:
+        from .paths import data_dir
+        details = traceback.format_exc()
+        try:
+            log = data_dir() / 'debug' / 'startup-error.log'
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(details, encoding='utf-8')
+            message = '程序启动失败，详情已保存：\n' + str(log)
+        except OSError:
+            message = '程序启动失败：\n' + details[-1800:]
+        if sys.platform == 'win32':
+            ctypes.windll.user32.MessageBoxW(None, message, 'AP-Url', 0x10)
+        return 1

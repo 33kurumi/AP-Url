@@ -104,7 +104,7 @@ footer{margin-top:44px;font-size:11px;color:rgba(255,255,255,.28);text-align:cen
   let html = '';
   html += '<section class="hero">'
         + '<div class="grade" style="color:' + T.grade_color + '">' + esc(T.grade) + '</div>'
-        + '<div class="sub">平均 ' + T.avg_pity + ' 抽 / 金　·　最高 ' + T.max_pity + ' 抽</div>'
+        + '<div class="sub">平均 ' + (T.avg_pity || '待校准') + ' 抽 / 金　·　最高 ' + (T.max_pity || '—') + ' 抽</div>'
         + '</section>';
 
   const B = D.banner || {};
@@ -133,7 +133,7 @@ footer{margin-top:44px;font-size:11px;color:rgba(255,255,255,.28);text-align:cen
                  : (f.off ? '<span class="tag off">歪</span>' : '');
     html += '<div class="card"><span class="idx">#' + f.index + '</span>'
           + '<div class="hd">' + head + '<div class="nm">' + esc(f.name) + '</div>' + badge + '</div>'
-          + '<div class="pt"><span>' + esc(f.pool) + '</span><span>' + f.pity + ' 抽</span></div>'
+          + '<div class="pt"><span>' + esc(f.pool) + '</span><span>' + (f.pity == null ? '待完整校准' : f.pity + ' 抽') + '</span></div>'
           + '<div class="pt"><span>' + esc(f.time) + '</span></div></div>';
   });
   html += '</div></section>';

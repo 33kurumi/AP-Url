@@ -130,13 +130,13 @@ class TestWindowAndLayout(unittest.TestCase):
             Store(root).save({'uid': '123', 'records': completed_pool('弦定观测', 75)}, '123')
             page = AnalysisPage(SimpleNamespace(data_dir=root, uid='123', data=Mock()))
             page.resize(1120, 860); page.show(); page._mode_changed(2); self.app.processEvents()
-            head = page.findChild(QWidget, 'distributionHeader')
+            head = page.body.findChild(QWidget, 'distributionHeader')
             row = head.layout()
             self.assertEqual(row.count(), 3)
             legend, sample = row.itemAt(1).widget(), row.itemAt(2).widget()
             self.assertLessEqual(abs(legend.width() - sample.width()), 2)
             self.assertEqual(legend.geometry().center().y(), sample.geometry().center().y())
-            texts = [w.text() for w in page.findChildren(QLabel)]
+            texts = [w.text() for w in page.body.findChildren(QLabel)]
             self.assertIn('角色池期望 58.3抽', texts)
             self.assertNotIn('UP池期望 58.3抽', texts)
             page.close()
