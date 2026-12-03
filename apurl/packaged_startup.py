@@ -73,8 +73,8 @@ def self_test(destination):
             require(all(Path(p).resolve().is_relative_to(bundle) for p in origins.values()), origins)
             require(data_dir() == Path(sys.executable).resolve().parent / 'data', 'incorrect user data path')
         result['checks']['bundled_imports'] = origins
-        for relative in ['assets/icon.ico', 'data/mappings.json', 'data/characters.json',
-                         'data/avatars.json', 'apurl/templates/report.html', 'LICENSE',
+        for relative in ['assets/icon.ico', 'data/templates/mappings.json', 'data/templates/characters.json',
+                         'data/templates/avatars.json', 'LICENSE',
                          'THIRD_PARTY_NOTICES.txt', 'assets/update_app.ps1']:
             require(asset(relative).is_file(), relative)
         result['checks']['resources'] = True
@@ -120,7 +120,6 @@ def self_test(destination):
         from .software_update_ui import SoftwareUpdateDialog
         from .store import Store
         from .characters import catalog
-        from .report import render
         with tempfile.TemporaryDirectory(prefix='apurl-bundle-check-') as folder:
             root = Path(folder)
             rows = [dict(pool_category='弦定观测', time=f'2026-11-29 12:0{i}',
@@ -129,7 +128,7 @@ def self_test(destination):
             store = Store(root)
             store.save({'uid': 'bundle-test', 'records': rows}, 'bundle-test')
             store.save({'uid': 'bundle-test', 'records': rows}, 'bundle-test')
-            require(list((root / 'backups').glob('*.json')), 'backup missing')
+            require(list(store.backups_dir('bundle-test').glob('*.json')), 'backup missing')
             result['stage'] = 'analysis views and export'
             save()
             page = AnalysisPage(SimpleNamespace(data_dir=root, uid='bundle-test', data=Mock()))
@@ -141,7 +140,6 @@ def self_test(destination):
             page.export_pool_image_to(root / 'summary.png')
             require((root / 'summary.png').stat().st_size > 1000, 'empty PNG export')
             require(len(catalog(root)) >= 24, 'incomplete public catalog')
-            require('涂山小玉' in render(store.load('bundle-test'), root), 'HTML template missing')
             release = Release('9.9.9', 'v9.9.9', '更新诊断', '离线测试，不连接网络。',
                 'https://github.com/33kurumi/AP-Url/releases/tag/v9.9.9',
                 'AP-Url-v9.9.9-windows-x64.exe', '', 128)
@@ -150,6 +148,53 @@ def self_test(destination):
                 dialog.close(); dialog.deleteLater()
             page.close(); page.deleteLater(); app.processEvents()
         result['checks']['analysis_dialogs_export_backup'] = True
+
+        result['stage'] = 'scan results, settings and data migration'
+        save()
+        from .models import Record, Page
+        from .session import Session
+        from .gui import DataPage
+        from qfluentwidgets import SettingCardGroup
+        with tempfile.TemporaryDirectory(prefix='apurl-scan-check-') as folder:
+            root = Path(folder)
+            uid = '900000123'
+            session = Session(root, log=lambda *_: None)
+            session.uid = uid
+            rows = [Record('弦定观测', f'2026-11-29 12:0{4-i}',
+                           '涂山小玉' if i == 0 else '枫糖', stars=5 if i == 0 else 4,
+                           type='角色', page=1, row=i+1) for i in range(5)]
+            rows[2].stars, rows[2].rarity_unverified = 0, True
+            session.accept_manual_page(Page(1, rows), {'page_position': (1, 1), 'row_count_verified': True})
+            outcome = session.finalize()
+            require(outcome['scan_preview_saved'] and not outcome['doc']['records'], 'uncertain scan overwrote archive')
+            window = SimpleNamespace(data_dir=root, uid=uid, data=Mock())
+            page = AnalysisPage(window)
+            require(page.viewing_scan and page.stats['totals']['pulls'] == 5
+                    and page.stats['totals']['unknown'] == 1, 'scan results missing')
+            for mode in range(3):
+                page._mode_changed(mode); app.processEvents()
+            page.export_pool_image_to(root / 'scan-summary.png')
+            require((root / 'scan-summary.png').stat().st_size > 1000, 'scan PNG export failed')
+            page.close(); page.deleteLater()
+            callbacks = ['pick_limited', 'export_pool_image', 'import_json', 'open_dir',
+                         'check_software_updates', 'update_public_data', 'open_backups', 'audit_history',
+                         'set_auto_software_updates', 'export_resources', 'import_resources',
+                         'open_project', 'export_logs']
+            settings = DataPage(SimpleNamespace(data_dir=root, uid=uid,
+                **{name: Mock() for name in callbacks}))
+            settings.resize(1100, 900); settings.show(); app.processEvents()
+            groups = settings.findChildren(SettingCardGroup)
+            gaps = [groups[i+1].y() - groups[i].y() - groups[i].height() for i in range(2)]
+            require(gaps == [12, 12], f'settings group gaps: {gaps}')
+            settings.close(); settings.deleteLater(); app.processEvents()
+            legacy = root / 'legacy'
+            legacy.mkdir()
+            (legacy / f'records.{uid}.json').write_text(json.dumps({'uid': uid, 'records': []}), encoding='utf-8')
+            (legacy / f'state.{uid}.json').write_text(json.dumps({'uid': uid, 'pools': {}}), encoding='utf-8')
+            migrated = Store(legacy)
+            require(migrated.load(uid)['records'] == [] and
+                    migrated.records_path(uid) == legacy / 'user' / uid / 'records.json', 'legacy migration failed')
+        result['checks']['scan_results_settings_migration'] = True
         result['ok'] = True
         result['stage'] = 'complete'
     except Exception:

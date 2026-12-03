@@ -161,10 +161,9 @@ def commit_import(preview: ImportPreview, store: Store):
     for row in preview.rows:
         grouped.setdefault(row.pool_category, []).append(row)
     result = store.apply(store.load(preview.uid), grouped, uid=preview.uid, full_scan_pools=set())
-    store.save(result['doc'], preview.uid)
     state = store.load_state(preview.uid)
     state.update(uid=preview.uid, last_import_at=result['doc']['exported_at'], last_import_source='json')
     for category in grouped:
         state.setdefault('pools', {}).setdefault(category, {})['count'] = sum(r.get('pool_category') == category for r in result['doc']['records'])
-    store.save_state(state, preview.uid)
+    store.save_pair(result['doc'], state, preview.uid)
     return result

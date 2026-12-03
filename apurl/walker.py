@@ -33,11 +33,12 @@ class Walker:
         self.window_title = cfg.get("window_title", "蓝色星原")
         self.page_delay = float(cfg.get("page_delay", 1.1))
         self.switch_delay = float(cfg.get("switch_delay", 1.3))
-        self.max_pages = int(cfg.get("max_pages", 30))
+        self.max_pages = int(cfg.get("max_pages", 2000))
         self.rect: tuple[int, int, int, int] | None = None
         self.debug_dir = Path(cfg["debug_dir"]) if cfg.get("debug_dir") else None
         self.log = cfg.get("log") or (lambda _s: None)
         self.cat_pos: dict[str, float] = {}   # 菜单名 → 面板内 y 比例（OCR 实测）
+        self.rejected_page = None
 
     # ---------- 基础动作 ----------
     def _rect(self):
@@ -155,6 +156,7 @@ class Walker:
     # ---------- 单个池 ----------
     def scan_pool(self, category: str, old_fps: list[str], dry_run: bool = False):
         """扫一个池，返回 (rows, full_scan, stop_reason)。"""
+        self.rejected_page = None
         rows: list[Record] = []
         full_scan = False
         reason = "max_pages"
@@ -180,6 +182,7 @@ class Walker:
         prev_fp: list[str] | None = None
         prev_position = None
         unchanged_reads = 0
+        validation_reads = 0
         visited = set()
         expected_total = None
         complete_rows = True
@@ -198,10 +201,6 @@ class Walker:
             if page.empty:
                 reason = "empty"
                 break
-            if not page.rows:
-                reason = "no_rows"
-                break
-
             actual = {r.pool_category for r in page.rows if r.pool_category}
             if actual and actual != {category}:
                 self.log(f"  分类未切换：期望 {category}，实际 {'、'.join(sorted(actual))}")
@@ -211,18 +210,87 @@ class Walker:
             position = meta.get("page_position")
             self.log(f"  页码 {position or '未读到'} · {len(page.rows)} 行 · OCR {meta.get('ocr_seconds', 0):.2f}s")
             valid_positions = bool(position) and (len(page.rows) == 5 if position and position[0] < position[1] else 1 <= len(page.rows) <= 5)
-            if any(r.gold_conflict for r in page.rows):
-                self.log('  五星文字与金色背景判定冲突，不接收该页，避免改变出金间隔。')
-                reason = 'gold_conflict'
+            if prev_position and position == prev_position:
+                if unchanged_reads < 2 and not dry_run:
+                    unchanged_reads += 1
+                    self.log('页码尚未改变，等待画面稳定后重新读取，不重复点击。')
+                    if self.stop_event is not None:
+                        self.stop_event.wait(max(.25, self.page_delay))
+                    else:
+                        time.sleep(max(.25, self.page_delay))
+                    p -= 1
+                    img, panel = self.frame()
+                    if panel is None:
+                        reason = 'panel_not_found'
+                        break
+                    continue
+                reason = 'page_not_changed'
                 break
+            if position and prev_position and (position[1] != prev_position[1] or position[0] != prev_position[0] + 1):
+                reason = 'page_gap'
+                break
+            callback = self.cfg.get('on_page')
+            if callable(callback):
+                page = callback(category, page, meta)
+            valid_positions = (bool(position) and (len(page.rows) == 5 if position[0] < position[1] else 1 <= len(page.rows) <= 5)
+                               and bool(meta.get('row_count_verified', True)))
+            validation_reason = ''
+            if not page.rows:
+                validation_reason = 'no_rows'
+            elif any(r.gold_conflict for r in page.rows):
+                validation_reason = 'gold_conflict'
+            elif any(r.stars not in (3, 4, 5) or getattr(r, 'rarity_unverified', False) for r in page.rows):
+                validation_reason = 'rarity_unverified'
+            elif any(not r.time for r in page.rows):
+                validation_reason = 'time_unverified'
+            elif any(a.time < b.time for a, b in zip(page.rows, page.rows[1:])):
+                validation_reason = 'time_order_changed'
+            elif not position or not valid_positions:
+                validation_reason = 'incomplete_scan'
+            if validation_reason:
+                if validation_reads < 2:
+                    validation_reads += 1
+                    self.log(f'  当前页校验为 {validation_reason}，第 {validation_reads}/2 次原地重读；不点击翻页')
+                    if self.stop_event is not None:
+                        self.stop_event.wait(.25)
+                    else:
+                        time.sleep(.25)
+                    p -= 1
+                    img, panel = self.frame()
+                    if panel is None:
+                        reason = 'panel_not_found'
+                        break
+                    continue
+                self.log(f'  当前页仍有 {validation_reason}，保留位置和原图，继续扫描；不会将未知星级当三星。')
+                self.rejected_page = position[0] if position else 0
+                if self.cfg.get('data_dir'):
+                    try:
+                        from .runlog import save_rejected_page
+                        meta['rejected_reason'] = validation_reason
+                        x, y, w, h = panel
+                        saved = save_rejected_page(self.cfg['data_dir'], self.cfg.get('uid', ''), category,
+                                                   page, meta, img[y:y + h, x:x + w])
+                        self.log(f'  待核验截图：{saved}')
+                    except Exception as exc:
+                        self.log(f'  ⚠ 可疑页诊断保存失败：{exc}；继续保留已读结果。')
+                if not position:
+                    reason = validation_reason
+                    break
+                if validation_reason == 'time_order_changed':
+                    for record in page.rows:
+                        record.time = ''
+                        record.suspect = True
+                # 页码可确认时，属性错误不再中止整池。末页条数不能确认则保留不完整标记。
+            validation_reads = 0
             for i, record in enumerate(page.rows, 1):
                 record.position_verified = valid_positions
                 if valid_positions:
                     record.page, record.row = position[0], i
-            if rows and any(r.time > rows[-1].time for r in page.rows):
-                self.log('  记录时间顺序异常，停止接收，避免错误对齐抽卡顺序。')
-                reason = 'time_order_changed'
-                break
+            last_time = next((row.time for row in reversed(rows) if row.time), '')
+            if last_time:
+                for record in page.rows:
+                    if record.time and record.time > last_time:
+                        record.time, record.suspect = '', True
 
             fp = [r.fingerprint for r in page.rows]
             # 同页可能是动画/网络尚未完成：只重新取帧，不能盲目补点而跳过中间页。
@@ -272,7 +340,7 @@ class Walker:
                 complete_rows = complete_rows and (len(page.rows) == 5 if position[0] < position[1] else 1 <= len(page.rows) <= 5)
             else:
                 complete_rows = False
-            complete_rows = complete_rows and all(r.time for r in page.rows)
+            complete_rows = complete_rows and valid_positions
             prev_fp = fp
             prev_position = position
             unchanged_reads = 0

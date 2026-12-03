@@ -23,6 +23,9 @@ UA = {
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36 apurl/0.1"
 }
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from apurl.resources import resource_file
+from apurl.data_layout import settings_file
 DATA = ROOT / "data"
 OUT = DATA / "avatars"
 SIZE = 192
@@ -39,7 +42,7 @@ def api(params: dict) -> dict:
 
 def load_items() -> dict[str, str]:
     """{物品ID: 中文名}"""
-    d = json.loads((DATA / "mappings.json").read_text(encoding="utf-8"))
+    d = json.loads(resource_file('mappings.json', DATA).read_text(encoding="utf-8"))
     out: dict[str, str] = {}
     for key, val in d["items"].items():
         if key.split(':', 1)[0] != '1':
@@ -48,7 +51,7 @@ def load_items() -> dict[str, str]:
         if not name or name.startswith("[test]"):
             continue
         out[key.split(":")[-1]] = name
-    wiki = DATA / 'characters.wiki.json'
+    wiki = settings_file(DATA, 'characters.wiki.json')
     if wiki.exists():
         for name, info in json.loads(wiki.read_text(encoding='utf-8')).get('characters', {}).items():
             if info.get('id'):
@@ -114,10 +117,11 @@ def main(argv: list[str]) -> int:
     print(f"物品 {len(items)} 个，wiki 上找到图标 {len(urls)} 个")
 
     mapping: dict[str, dict] = {}
-    old = DATA / "avatars.json"
-    if old.exists():
+    old = DATA / 'templates' / 'avatars.json'
+    source = resource_file('avatars.json', DATA)
+    if source.exists():
         try:
-            mapping = json.loads(old.read_text(encoding="utf-8"))
+            mapping = json.loads(source.read_text(encoding="utf-8"))
             valid_names = set(items.values())
             mapping = {name: info for name, info in mapping.items() if name in valid_names}
         except Exception:
@@ -137,6 +141,7 @@ def main(argv: list[str]) -> int:
         if ok <= 12 or only:
             print(f"  {name} ({num}) -> {rel or '(仅链接)'}")
 
+    old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"共 {ok} 张，写入 {old}")
     return 0

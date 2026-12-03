@@ -89,14 +89,52 @@ class TestAutoCollection(unittest.TestCase):
 
     def test_missing_row_on_middle_page_does_not_authorize_replacement(self):
         w = self.walker()
-        with patch('apurl.walker.parse_page', side_effect=[
-            (Page(1, rows()[:4]), {'page_position': (1, 2)}),
-            (Page(2, rows()), {'page_position': (2, 2)}),
+        with patch('apurl.walker.time.sleep'), patch('apurl.walker.parse_page', side_effect=[
+            (Page(1, rows()), {'page_position': (1, 3)}),
+            (Page(2, rows()[:4]), {'page_position': (2, 3)}),
+            (Page(2, rows()[:4]), {'page_position': (2, 3)}),
+            (Page(2, rows()[:4]), {'page_position': (2, 3)}),
+            (Page(3, rows()), {'page_position': (3, 3)}),
         ]):
             result, full, why = w.scan_pool(POOL, [])
-        self.assertEqual(len(result), 9)
+        self.assertEqual(len(result), 14)
         self.assertEqual(why, 'incomplete_scan')
         self.assertFalse(full)
+
+    def test_unverified_five_rereads_then_continues_scanning(self):
+        w = self.walker()
+        bad = rows()
+        bad[0].rarity_unverified = True
+        with patch('apurl.walker.time.sleep'), \
+             patch('apurl.walker.parse_page', side_effect=[
+                 (Page(1, bad), {'page_position': (1, 2)}),
+                 (Page(1, bad), {'page_position': (1, 2)}),
+                 (Page(1, bad), {'page_position': (1, 2)}),
+                 (Page(2, rows()), {'page_position': (2, 2)}),
+             ]) as parsed:
+            result, full, why = w.scan_pool(POOL, [])
+        self.assertEqual(len(result), 10)
+        self.assertTrue(full)
+        self.assertEqual(why, 'last_page')
+        self.assertEqual(parsed.call_count, 4)
+        self.assertTrue(result[0].rarity_unverified)
+        self.assertEqual(w.click_rel.call_count, 2)  # 原页读完后正常继续，不重复补点。
+
+    def test_empty_ocr_result_is_reread_and_never_skipped(self):
+        w = self.walker()
+        with patch('apurl.walker.time.sleep'), patch('apurl.walker.parse_page', side_effect=[
+                (Page(1, []), {'page_position': (1, 2)}),
+                (Page(1, []), {'page_position': (1, 2)}),
+                (Page(1, []), {'page_position': (1, 2)}),
+                (Page(2, rows()), {'page_position': (2, 2)}),
+        ]) as parsed:
+            result, full, why = w.scan_pool(POOL, [])
+        self.assertEqual(len(result), 5)
+        self.assertFalse(full)
+        self.assertEqual(why, 'incomplete_scan')
+        self.assertEqual(parsed.call_count, 4)
+        self.assertEqual(w.click_rel.call_count, 2)
+        self.assertEqual(w.rejected_page, 1)
 
     def test_delayed_transition_is_reread_without_an_extra_click(self):
         w = self.walker()

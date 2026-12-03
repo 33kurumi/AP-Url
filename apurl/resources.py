@@ -20,7 +20,11 @@ def resource_file(name, data_dir=None):
                 return path
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    return base / name if (base / name).exists() else asset('data') / name
+    for candidate in (base / 'templates' / name, base / name,
+                      asset('data/templates') / name, asset('data') / name):
+        if candidate.exists():
+            return candidate
+    return asset('data/templates') / name
 
 
 def export_resource_pack(data_dir, destination, *, prefer_local=False):
@@ -28,7 +32,9 @@ def export_resource_pack(data_dir, destination, *, prefer_local=False):
     from .banners import load_policy
     base = Path(data_dir)
     def source_file(name):
-        local = base / name
+        local = base / 'templates' / name
+        if not local.is_file():
+            local = base / name
         return local if prefer_local and local.is_file() else resource_file(name, base)
     files = {'mappings.json': source_file('mappings.json').read_bytes()}
     characters = {}

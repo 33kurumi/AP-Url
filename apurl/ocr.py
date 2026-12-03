@@ -13,6 +13,7 @@ class OcrEngine:
     def __init__(self, backend: str = "auto"):
         self.backend = backend
         self._engine = None
+        self.last_line_score = 0.0
 
     def _init(self):
         if self._engine is not None:
@@ -49,4 +50,8 @@ class OcrEngine:
         """已定位的单行文字直接识别，省掉文本检测和方向分类。"""
         self._init()
         result, _ = self._engine(img, use_det=False, use_cls=False)
-        return "".join(str(item[0]) for item in (result or []))
+        texts = [str(item[0]) for item in (result or [])]
+        scores = [float(item[1]) for item in (result or [])
+                  if len(item) > 1 and isinstance(item[1], (int, float))]
+        self.last_line_score = min(scores) if scores else 0.0
+        return "".join(texts)

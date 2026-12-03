@@ -58,7 +58,7 @@ class TestWindowAndLayout(unittest.TestCase):
             second.show(); self.app.processEvents()
             self.assertEqual(second.size(), first.size())
             self.assertFalse(second.isMinimized())
-            (Path(folder) / 'window-state.json').write_text('broken', encoding='utf-8')
+            (Path(folder) / 'settings' / 'window-state.json').write_text('broken', encoding='utf-8')
             self.assertFalse(restore_window_state(second, folder))
             first.close(); second.close()
 
@@ -83,6 +83,7 @@ class TestWindowAndLayout(unittest.TestCase):
             window._bottom_mode = False
             window._cfg_with_ui = Mock(return_value={})
             window._on_ok = window._on_err = window._on_worker_finished = Mock()
+            window._on_uid_required = Mock()
             window._toast = Mock()
             window.home = Mock()
             window.home.btn = QPushButton()
@@ -115,7 +116,7 @@ class TestWindowAndLayout(unittest.TestCase):
             window.worker = None
             self.assertTrue(save_window_state(window, root))
             window.close()
-            saved = json.loads((root / 'window-state.json').read_text('utf-8'))
+            saved = json.loads((root / 'settings' / 'window-state.json').read_text('utf-8'))
             self.assertTrue(saved['maximized'])
             reopened = QWidget()
             self.assertTrue(restore_window_state(reopened, root))

@@ -23,9 +23,10 @@ class TestBackupsAndAudit(unittest.TestCase):
             store = Store(Path(folder))
             old = {'uid': '123', 'records': [Record(POOL, '2026-11-29 12:00', '魂引', stars=3).to_dict()]}
             store.save(old, '123')
+            saved_old = dict(store.load('123'))
             store.save_state({'uid': '123', 'pools': {}, 'marker': 'old-state'}, '123')
             store.save({'uid': '123', 'records': []}, '123')
-            self.assertEqual(json.loads(store.last_backup.read_text('utf-8')), old)
+            self.assertEqual(json.loads(store.last_backup.read_text('utf-8')), saved_old)
             state_backup = store.last_backup.with_name(store.last_backup.name.replace('records', 'state', 1))
             self.assertEqual(json.loads(state_backup.read_text('utf-8'))['marker'], 'old-state')
 

@@ -23,7 +23,7 @@ class DistributionChart(QWidget):
     def mouseMoveEvent(self, event):
         i = max(0, min(8, int((event.position().x() - 25) / max(1, self.width() - 45) * 9)))
         self.setToolTip(f'{i * self.step + 1}–{(i + 1) * self.step} 抽：实际 {self.bins[i]} 个，期望 {self.expected[i]:.3f} 个，参考概率 {self.distribution["probabilities"][i]:.2%}\n'
-                       f'样本 {self.distribution["samples"]} 金：角色 {self.distribution["role"]}，武器 {self.distribution["weapon"]}；不含新手池。')
+                       f'样本 {self.distribution["samples"]} 金：角色 {self.distribution["role"]}，灵子 {self.distribution["weapon"]}；不含新手池。')
         super().mouseMoveEvent(event)
 
     def paintEvent(self, event):

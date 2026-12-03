@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .banners import clean
 from .dicts import Dictionary
+from .data_layout import settings_file
 
 API = 'https://wiki.biligame.com/ap/api.php'
 
@@ -24,7 +25,8 @@ def catalog(data_dir):
     base = Path(data_dir)
     dic = Dictionary()
     result = {}
-    avatars = _read(base / 'avatars.json')
+    from .resources import resource_file
+    avatars = _read(resource_file('avatars.json', base))
     by_name = {v['name']: v for v in dic.items.values()}
     role_names = {v['name'] for key, v in dic.items.items() if key.startswith('1:')}
     other_names = {v['name'] for key, v in dic.items.items() if key.split(':', 1)[0] not in ('1', 'public')}
@@ -32,17 +34,17 @@ def catalog(data_dir):
         if name in other_names and name not in role_names:
             continue  # 兼容旧头像索引，皮肤/道具不进入角色目录。
         result[name] = dict(name=name, stars=by_name.get(name, {}).get('stars', 0), source='本地头像索引')
-    for name, item in _read(base / 'characters.wiki.json').get('characters', {}).items():
+    for name, item in _read(settings_file(base, 'characters.wiki.json')).get('characters', {}).items():
         previous = result.get(name, {})
         result[name] = {**previous, **item, 'name': name, 'source': 'Wiki 缓存'}
         result[name]['stars'] = item.get('stars') or previous.get('stars', 0)
     from .resources import resource_file
     public = _read(resource_file('characters.json', base))
-    local_time = _read(base / 'characters.wiki.json').get('updated_at', '')
+    local_time = _read(settings_file(base, 'characters.wiki.json')).get('updated_at', '')
     for name, item in public.get('characters', {}).items():
         if name not in result or public.get('updated_at', '') >= local_time:
             result[name] = {**result.get(name, {}), **item, 'name': name, 'source': '作者公共资源包'}
-    for path in base.glob('records*.json'):
+    for path in [*base.glob('records*.json'), *(base / 'user').glob('*/records.json')]:
         rows = _read(path).get('records', [])
         if not isinstance(rows, list):
             continue
@@ -56,7 +58,7 @@ def catalog(data_dir):
                 result.setdefault(name, dict(name=name, stars=row.get('stars', 0), source='抽卡记录'))
                 if not result[name].get('stars'):
                     result[name]['stars'] = row.get('stars', 0)
-    for name, item in _read(base / 'characters.local.json').items():
+    for name, item in _read(settings_file(base, 'characters.local.json')).items():
         result[name] = {**result.get(name, {}), **item, 'name': name, 'source': '手动补充'}
     return result
 
@@ -65,7 +67,7 @@ def add_character(data_dir, name, stars):
     name = clean(name)
     if not name:
         raise ValueError('请输入角色名')
-    path = Path(data_dir) / 'characters.local.json'
+    path = settings_file(data_dir, 'characters.local.json', write=True)
     data = _read(path)
     data[name] = dict(stars=stars)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -107,7 +109,7 @@ def sync_wiki(data_dir):
                     release_date=f'{int(release[1]):04d}-{int(release[2]):02d}-{int(release[3]):02d}' if release else '')
     if not characters:
         raise ValueError('未能解析 Wiki 角色目录，保留本地数据')
-    path = Path(data_dir) / 'characters.wiki.json'
+    path = settings_file(data_dir, 'characters.wiki.json', write=True)
     old = _read(path).get('characters', {})
     path.write_text(json.dumps(dict(updated_at=datetime.now().astimezone().isoformat(timespec='seconds'),
                                    characters={**old, **characters}), ensure_ascii=False, indent=2), encoding='utf-8')

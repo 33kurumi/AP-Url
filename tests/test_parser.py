@@ -4,6 +4,7 @@
 """
 import sys
 import unittest
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,6 +41,9 @@ class TestStars(unittest.TestCase):
     def test_five(self):
         self.assertEqual(split_stars("法兰塔(5星)"), ("法兰塔", 5))
 
+    def test_fullwidth_digits_in_stars(self):
+        self.assertEqual(split_stars("法兰塔（５星）"), ("法兰塔", 5))
+
 
 class TestDict(unittest.TestCase):
     @classmethod
@@ -67,7 +71,9 @@ def _r(t, name, stars=3, pool="弦定观测"):
 
 class TestMerge(unittest.TestCase):
     def setUp(self):
-        self.s = Store(Path("/tmp/_apurl_test"))
+        temporary = tempfile.TemporaryDirectory(prefix='apurl-merge-')
+        self.addCleanup(temporary.cleanup)
+        self.s = Store(Path(temporary.name))
 
     def test_full_overlap_no_dup(self):
         old = [_r("2026-11-27 12:22", "枫糖", 4).to_dict(),

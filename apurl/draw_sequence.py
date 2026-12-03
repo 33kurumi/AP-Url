@@ -11,13 +11,22 @@ def rank(row):
 
 
 def validate_positions(rows):
+    from .models import VALID_STARS
+    if any(r.stars not in VALID_STARS for r in rows):
+        raise SequenceConflict('存在无法确认的星级，不能据此确定五星数量或抽卡顺序，请重新采集。')
     if not all(r.position_verified and r.page > 0 and 1 <= r.row <= 5 for r in rows):
         raise SequenceConflict('页码或行位置未核实，无法安全计算出金间隔，请完整重扫校准。')
     positions = [rank(r) for r in rows]
     if positions != list(range(positions[0], positions[0] + len(rows))):
         raise SequenceConflict('记录位置不连续，不能把缺行当成少抽了几次。请完整重扫校准。')
-    if any(r.gold_conflict for r in rows):
-        raise SequenceConflict('五星文字与背景判定冲突，保留旧数据，请复核后重扫。')
+    if any(r.gold_conflict or getattr(r, 'rarity_unverified', False) for r in rows):
+        raise SequenceConflict('五星证据冲突或星级无法确认，保留旧数据，请复核后重扫。')
+    from datetime import datetime
+    try:
+        for r in rows:
+            datetime.strptime(r.time, '%Y-%m-%d %H:%M')
+    except (TypeError, ValueError):
+        raise SequenceConflict('时间缺失或不是真实日期，无法安全对齐抽卡位置，请重新采集该页。') from None
     if any(not r.time for r in rows) or any(a.time < b.time for a, b in zip(rows, rows[1:])):
         raise SequenceConflict('时间缺失或顺序异常，无法安全对齐抽卡位置，请完整重扫校准。')
 

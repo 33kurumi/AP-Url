@@ -2,8 +2,9 @@
 
 打包成 exe 后，`__file__` 指向 PyInstaller 的解压目录（_internal），
 用户数据如果也写在那里，找起来很难受。所以：
-- 包内资源（mappings.json、report.html 模板）→ 解压目录，只读
-- 用户数据（records.json、report.html、avatars/）→ exe 同级的 data/，可写可备份
+- 包内资源（词典、角色目录和头像索引）→ 解压目录 data/templates/，只读
+- 账号记录与状态 → exe 同级 data/user/<UID>/，可写可备份
+- 全局偏好与规则 → data/settings/；旧平铺文件在启动时校验迁移
 """
 
 from __future__ import annotations

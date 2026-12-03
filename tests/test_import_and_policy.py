@@ -24,11 +24,12 @@ class TestJsonImport(unittest.TestCase):
     def test_example_preview_and_idempotent_commit(self):
         preview = preview_import(json.loads(EXAMPLE), self.store)
         self.assertEqual(preview.result['new'], 2)
-        self.assertEqual(list(self.store.dir.iterdir()), [])
+        self.assertFalse(self.store.records_path(preview.uid).exists())
+        self.assertFalse(self.store.state_path(preview.uid).exists())
         result = commit_import(preview, self.store)
         self.assertEqual(result['new'], 2)
         self.assertEqual(commit_import(preview, self.store)['new'], 0)
-        self.assertTrue(list((self.store.dir / 'backups').glob('*.json')))
+        self.assertTrue(list(self.store.backups_dir(preview.uid).glob('*.json')))
 
     def test_chinese_grouped_fields_and_quantity(self):
         data = {'UID': '321', '弦定观测': [dict(名称='涂山小玉(5星)', 时间='2026/11/28 02:48', 数量=2)]}
@@ -171,7 +172,7 @@ class TestDialogsAndScrolling(unittest.TestCase):
             self.assertIn('新角色', dialog.entries)
             dialog._save()
             self.assertIn('新角色', load_policy(folder)['roles'])
-            self.assertTrue((Path(folder) / 'characters.local.json').exists())
+            self.assertTrue((Path(folder) / 'settings' / 'characters.local.json').exists())
 
 
 if __name__ == '__main__':

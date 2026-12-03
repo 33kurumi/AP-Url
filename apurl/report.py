@@ -1,4 +1,4 @@
-"""统计 + 渲染分析页。"""
+"""为原生 Qt 分析页和 PNG 导出提供统一统计结构。"""
 from __future__ import annotations
 
 import json
@@ -7,11 +7,10 @@ from datetime import date, timedelta
 from pathlib import Path
 import heapq
 
-TEMPLATE = Path(__file__).resolve().parent / "templates" / "report.html"
+from .banners import clean, classify_event
+from .scan_results import known_rarity
 
-from .banners import clean, load as load_banners, load_policy, classify_event
-
-# 每金抽数 → 评级。阈值参考保底 80 抽。
+# 每金抽数 → 评级；条形长度另按角色 90 抽、灵子 80 抽保底计算。
 GRADES = [
     (45, "欧皇临世", "#ffd479"),
     (52, "欧气十足", "#ffc255"),
@@ -45,6 +44,7 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
     verified = {}
     numbered = {}
     last_gold_index = {}
+    scan_status = doc.get('scan_results', {})
     for category, group in grouped.items():
         indices = sorted(int(r.get('draw_index', 0)) for r in group)
         sequenced = bool(indices) and indices[0] > 0 and indices == list(range(indices[0], indices[0] + len(indices)))
@@ -60,19 +60,31 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
     fives: list[dict] = []
     pools: "OrderedDict[str, dict]" = OrderedDict()
     four_counts = {}
+    unknown_since_gold = {}
+    first_gold_seen = set()
 
     for r in ordered:
         pool = r.get("pool_category", "") or "未知"
-        p = pools.setdefault(pool, {"name": pool, "pulls": 0, "five": 0, "four": 0})
+        p = pools.setdefault(pool, {"name": pool, "pulls": 0, "five": 0, "four": 0, 'unknown': 0})
         p["pulls"] += 1
         counters[pool] = counters.get(pool, 0) + 1
         stars = int(r.get("stars", 0) or 0)
+        if not known_rarity(r):
+            p['unknown'] += 1
+            unknown_since_gold[pool] = True
+            continue
         if stars == 5:
             p["five"] += 1
             pity = counters[pool] if verified[pool] else None
             if numbered[pool]:
                 pity = r['draw_index'] - last_gold_index[pool]
                 last_gold_index[pool] = r['draw_index']
+            if unknown_since_gold.get(pool) or (pool not in first_gold_seen and
+                    scan_status.get(pool, {}).get('view') == 'scan' and
+                    (not scan_status[pool].get('complete') or not scan_status[pool].get('history_start_known', True))):
+                pity = None
+            first_gold_seen.add(pool)
+            unknown_since_gold[pool] = False
             name = r.get("name", "")
             classification, hit, off = classify_event(name, pool, r.get('pool_name', ''), r.get('time', ''), policy, lim)
             fives.append({
@@ -80,7 +92,7 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
                 "time": r.get("time", ""),
                 "pool": pool,
                 "pity": pity,
-                "pity_verified": verified[pool],
+                "pity_verified": verified[pool] and pity is not None,
                 "index": len(fives) + 1,
                 "type": r.get("type", ""),
                 "pos": p["pulls"],
@@ -101,18 +113,21 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
     five_n = len(fives)
     stars_count = {"3": 0, "4": 0, "5": 0}
     for r in ordered:
-        s = str(int(r.get("stars", 0) or 3))
-        if s in stars_count:
+        s = str(int(r.get("stars", 0) or 0))
+        if s in stars_count and known_rarity(r):
             stars_count[s] += 1
 
     average_fives = [f for f in fives if f['pool'] != '新手观测' and f['pity'] is not None]
     avg = sum(f['pity'] for f in average_fives) / len(average_fives) if average_fives else 0.0
     average_pending = any(f['pool'] != '新手观测' and f['pity'] is None for f in fives)
-    if average_pending:
+    if average_pending and not doc.get('scan_preview'):
         avg = 0.0
     grade_name, grade_color = _grade(avg) if average_fives else ("待完整校准" if any(not v for v in verified.values()) else "数据太少", "#8fd6ff")
     if average_pending:
         grade_name, grade_color = '待完整校准', '#8fd6ff'
+    unknown_n = sum(pool['unknown'] for pool in pools.values())
+    if doc.get('scan_preview') and (unknown_n or average_pending):
+        grade_name, grade_color = '部分字段待识别', '#8fd6ff'
 
     up = sum(1 for f in fives if f["limited"])
     off = sum(1 for f in fives if f["off"])
@@ -125,11 +140,13 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
         p["current_pity"] = counters[p["name"]] if verified[p['name']] else None
         if numbered[p['name']]:
             p['current_pity'] = grouped[p['name']][-1]['draw_index'] - last_gold_index[p['name']]
+        if unknown_since_gold.get(p['name']):
+            p['current_pity'] = None
         p['current_four_characters'] = four_counts.get(p['name'], {})
         p["rate"] = round(p["five"] / p["pulls"] * 100, 1) if p["pulls"] else 0.0
 
     common_four = Counter(r.get('name', '') for r in ordered
-                          if int(r.get('stars', 0) or 0) == 4 and r.get('type') == '角色')
+                          if known_rarity(r) and int(r.get('stars', 0) or 0) == 4 and r.get('type') == '角色')
     by_day = {}
     for r in ordered:
         try:
@@ -138,7 +155,7 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
             continue
         cell = by_day.setdefault(day, {'pulls': 0, 'five': 0})
         cell['pulls'] += 1
-        cell['five'] += int(int(r.get('stars', 0) or 0) == 5)
+        cell['five'] += int(known_rarity(r) and int(r.get('stars', 0) or 0) == 5)
     activity = []
     if by_day:
         # 长期导入时显示最近 180 个自然日，补零以保留实际时间间隔。
@@ -154,7 +171,7 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
         if f['pool'] in seen_pool and f['pity'] is not None and f['pity'] <= 10:
             close_golds += 1
         seen_pool.add(f['pool'])
-    intervals_pending = any(f['pity'] is None for f in fives)
+    intervals_pending = bool(unknown_n) or any(f['pity'] is None for f in fives)
 
     return {
         "empty": False,
@@ -174,6 +191,7 @@ def build_stats(doc: dict, limited: list[str] | None = None, policy: dict | None
             "five": five_n,
             "four": stars_count["4"],
             "three": stars_count["3"],
+            'unknown': unknown_n,
             "avg_pity": round(avg, 1),
             "avg_pity_samples": len(average_fives),
             "five_rate": round(five_n / pulls * 100, 2) if pulls else 0.0,
@@ -229,16 +247,3 @@ def load_avatars(data_dir: Path | str | None) -> dict[str, str]:
         elif rel:
             out[name] = rel
     return out
-
-
-def render(doc: dict, data_dir: Path | str | None = None) -> str:
-    limited = load_banners(data_dir)
-    stats = build_stats(doc, limited, load_policy(data_dir))
-    if not stats.get("empty"):
-        stats["avatars"] = load_avatars(data_dir)
-        stats['avatars'] = {name: Path(src).as_uri() if Path(src).is_absolute() else src
-                            for name, src in stats['avatars'].items()}
-        stats["limited"] = limited
-    tpl = TEMPLATE.read_text(encoding="utf-8")
-    payload = json.dumps(stats, ensure_ascii=False)
-    return tpl.replace("/*__DATA__*/", f"window.__DATA__ = {payload};")

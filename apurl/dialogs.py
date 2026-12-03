@@ -91,6 +91,49 @@ class DarkDialog(QDialog):
         super().showEvent(event)
 
 
+class UidDialog(DarkDialog):
+    """采集前补齐账号；重试和手动输入都不会复用上一次的 UID。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('未能识别 UID')
+        self.setStyleSheet(DARK)
+        self.setMinimumWidth(520)
+        self.retry = False
+        self.value = ''
+        layout = QVBoxLayout(self)
+        note = QLabel('尚未发送自动点击，也没有写入抽卡档案。\n可以重新识别，或输入游戏界面中显示的 UID。')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addWidget(QLabel('游戏 UID（1～32 位数字）'))
+        self.input = QLineEdit()
+        self.input.setPlaceholderText('请输入当前账号的 UID')
+        self.input.setMaxLength(32)
+        self.input.returnPressed.connect(self._confirm)
+        layout.addWidget(self.input)
+        self.status = QLabel('手动 UID 仅用于本次采集，不会覆盖其他账号。')
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        controls = QHBoxLayout()
+        button('重新识别', self._retry, controls)
+        controls.addStretch()
+        button('取消采集', self.reject, controls)
+        button('使用此 UID', self._confirm, controls, True)
+        layout.addLayout(controls)
+        self.input.setFocus()
+
+    def _retry(self):
+        self.retry = True
+        self.reject()
+
+    def _confirm(self):
+        value = self.input.text().strip()
+        if not value.isdigit() or not 1 <= len(value) <= 32:
+            self.status.setText('UID 必须是 1～32 位数字，请核对后再试。')
+            return
+        self.value = value
+        self.accept()
+
+
 class JsonImportDialog(DarkDialog):
     def __init__(self, data_dir, uid, parent=None):
         super().__init__(parent)

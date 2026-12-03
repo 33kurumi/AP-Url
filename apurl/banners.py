@@ -1,12 +1,13 @@
 """限定角色名单：出金命中名单算「中 UP」（不歪），没命中算「歪」。
 
-名单存在 data/banners.json，界面里勾选，随记录一起算不歪率。
+名单存在 data/settings/banners.json，界面里勾选，随记录一起算不歪率。
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from .data_layout import settings_file
 
 FILE = "banners.json"
 NOTE = "出金命中这些角色名视为中 UP（不歪），其余算歪"
@@ -23,7 +24,7 @@ def clean(name: str) -> str:
 def load(data_dir) -> list[str]:
     if not data_dir:
         return []
-    p = Path(data_dir) / FILE
+    p = settings_file(data_dir, FILE)
     if not p.exists():
         return []
     try:
@@ -40,7 +41,7 @@ def load(data_dir) -> list[str]:
 
 
 def save(data_dir, names) -> Path:
-    p = Path(data_dir) / FILE
+    p = settings_file(data_dir, FILE, write=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     body = {"limited": sorted({clean(n) for n in names if clean(n)}), "note": NOTE}
     p.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -55,7 +56,7 @@ def load_policy(data_dir) -> dict:
     except (OSError, ValueError, TypeError):
         pass
     try:
-        raw = json.loads((Path(data_dir) / FILE).read_text(encoding='utf-8'))
+        raw = json.loads(settings_file(data_dir, FILE).read_text(encoding='utf-8'))
         result = raw if isinstance(raw, dict) else {'limited': load(data_dir)}
     except (OSError, ValueError, TypeError):
         result = {'limited': []}
@@ -65,7 +66,7 @@ def load_policy(data_dir) -> dict:
 
 
 def save_policy(data_dir, policy):
-    p = Path(data_dir) / FILE
+    p = settings_file(data_dir, FILE, write=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(policy, ensure_ascii=False, indent=2), encoding='utf-8')
 

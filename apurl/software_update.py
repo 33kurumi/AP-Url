@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 
 from .paths import asset, is_frozen
+from .data_layout import settings_file
 
 REPOSITORY = '33kurumi/AP-Url'
 LATEST_URL = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
@@ -211,7 +212,7 @@ def download_update(release, data_dir, *, progress=None, cancel=None, opener=Non
 
 def load_settings(data_dir):
     try:
-        value = json.loads((Path(data_dir) / 'software-update.json').read_text('utf-8'))
+        value = json.loads(settings_file(data_dir, 'software-update.json').read_text('utf-8'))
         return bool(value.get('auto_check', True))
     except (OSError, ValueError, AttributeError):
         return True
@@ -219,7 +220,7 @@ def load_settings(data_dir):
 
 def save_settings(data_dir, enabled):
     folder = Path(data_dir); folder.mkdir(parents=True, exist_ok=True)
-    path = folder / 'software-update.json'; tmp = path.with_suffix('.tmp')
+    path = settings_file(folder, 'software-update.json', write=True); tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps({'auto_check': bool(enabled)}), encoding='utf-8')
     tmp.replace(path)
 

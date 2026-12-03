@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
-    QApplication, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QDialog, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 
 try:
@@ -28,7 +28,7 @@ from qfluentwidgets import (
 
 from .models import POOL_CATEGORIES
 from .paths import asset
-from .session import Session
+from .session import Session, UidRequiredError
 
 VK_F8 = 0x77
 VK_F9 = 0x78
@@ -55,6 +55,7 @@ class CollectWorker(QThread):
     logSignal = Signal(str)
     okSignal = Signal(str, str)
     errSignal = Signal(str)
+    uidRequired = Signal()
 
     def __init__(self, data_dir: Path, cfg: dict, mode: int, pools: list[str]):
         super().__init__()
@@ -81,8 +82,14 @@ class CollectWorker(QThread):
             msg = f"新增 {result['new']} 条记录"
             withheld = [name for name, item in result['detail'].items() if item.get('withheld')]
             if withheld:
-                msg += '；' + '、'.join(withheld) + '扫描未完成，已保留旧数据，请查看日志'
+                if result.get('scan_preview_saved'):
+                    msg += '；本次识别结果已显示，部分字段待自动确认；已保存历史保留'
+                else:
+                    msg += '；部分结果待自动确认，结果视图未能保存，请查看日志；已保存历史保留'
             self.okSignal.emit(msg + ("　" + detail if detail else ""), s.uid)
+        except UidRequiredError as exc:
+            self.logSignal.emit(str(exc))
+            self.uidRequired.emit()
         except Exception as e:
             import traceback
             self.logSignal.emit(traceback.format_exc())
@@ -328,7 +335,15 @@ class DataPage(QScrollArea):
         lay.setContentsMargins(30, 22, 30, 22)
         lay.setSpacing(12)
 
-        lay.addWidget(TitleLabel("数据"))
+        from . import __version__
+        heading = QHBoxLayout()
+        heading.addWidget(TitleLabel("设置"))
+        version = QLabel(f'v{__version__}')
+        version.setObjectName('currentVersion')
+        version.setStyleSheet(f'color:{GOLD};font-size:16px;font-weight:600;padding:4px 10px;')
+        heading.addWidget(version)
+        heading.addStretch()
+        lay.addLayout(heading)
         cap = CaptionLabel("记录只存在本地，不会上传任何服务器。")
         cap.setTextColor(MUTED, MUTED)
         lay.addWidget(cap)
@@ -337,55 +352,46 @@ class DataPage(QScrollArea):
         self.stat.setTextColor(MUTED, MUTED)
         lay.addWidget(self.stat)
 
-        lay.addSpacing(6)
         g2 = SettingCardGroup("统计口径", self)
         self.limited_card = self._push_card("管理…", FIF.TAG, "角色分类与 UP 规则",
                                             "星级、限定/常驻、转常驻日期和历史 UP", self.w.pick_limited)
         g2.addSettingCard(self.limited_card)
         lay.addWidget(g2)
 
-        lay.addSpacing(10)
-        group = SettingCardGroup("文件", self)
-        group.addSettingCard(self._push_card("查看分析", FIF.DOCUMENT, "工具内分析",
-                                             "抽卡总结、卡片模式与数据统计", self.w.open_report))
-        group.addSettingCard(self._push_card("刷新", FIF.SYNC, "刷新分析",
-                                             "使用当前账号的本地记录重新统计", self.w.render_report))
-        group.addSettingCard(self._push_card("导出 HTML", FIF.DOCUMENT, "导出分析副本",
-                                             "可选：保存为 data/report.html", self.w.export_report))
-        group.addSettingCard(self._push_card('定位 JSON', FIF.FOLDER, '定位当前账号数据文件',
-                                             '在资源管理器中选中当前账号的 records 文件', self.w.reveal_records))
-        group.addSettingCard(self._push_card('导出长图', FIF.DOCUMENT, '五个卡池抽卡总结',
-                                             '保存完整 PNG 长图，包括屏幕外的五星记录', self.w.export_pool_image))
+        group = SettingCardGroup("导入导出", self)
+        group.addSettingCard(self._push_card('导出长图', FIF.DOCUMENT, '完整抽卡分析',
+                                             '保存概览、五星汇总和五个卡池的完整 PNG 长图', self.w.export_pool_image))
         group.addSettingCard(self._push_card("导入 JSON", FIF.DOCUMENT, "JSON 新增导入",
                                              "先看格式示例，适配并预览后确认新增", self.w.import_json))
-        group.addSettingCard(self._push_card('本地自检', FIF.SEARCH, 'JSON 历史自检与恢复',
-                                             '检查错字、位置重复和数量差异，预览后修正或恢复备份', self.w.audit_history))
-        group.addSettingCard(self._push_card('打开备份', FIF.FOLDER, '历史备份',
-                                             '每次写入记录前，自动保存上一份记录及状态', self.w.open_backups))
-        group.addSettingCard(self._push_card('导出日志', FIF.DOCUMENT, '运行诊断日志',
-                                             '导出带时间、错误堆栈、逐页记录与环境信息的日志包', self.w.export_logs))
-        group.addSettingCard(self._push_card("打开目录", FIF.FOLDER, "数据目录",
-                                             "records.json / state.json 都在这里", self.w.open_dir))
+        group.addSettingCard(self._push_card("打开目录", FIF.FOLDER, "JSON 导出定位",
+                                             "可打开抽卡记录 records.json 所在目录", self.w.open_dir))
         lay.addWidget(group)
-        project = SettingCardGroup('项目', self)
-        project.addSettingCard(self._push_card('打开 GitHub', FIF.LINK, 'AP-Url 项目地址',
-            'https://github.com/33kurumi/AP-Url', self.w.open_project))
-        from . import __version__
+        updates = SettingCardGroup('更新同步', self)
         self.software_card = self._push_card('检查更新', FIF.SYNC, '软件版本更新',
             f'当前 v{__version__} · 从 GitHub 正式 Release 下载新版软件', self.w.check_software_updates)
-        project.addSettingCard(self.software_card)
+        updates.addSettingCard(self.software_card)
+        self.update_card = self._push_card('更新数据', FIF.SYNC, '从 GitHub 更新公共资料',
+            '下载作者维护的词典、角色分类与头像；保留个人记录及自定义规则', self.w.update_public_data)
+        updates.addSettingCard(self.update_card)
+        updates.addSettingCard(self._push_card('打开备份', FIF.FOLDER, '历史备份',
+                                             '打开当前账号的 records/state 成对历史备份', self.w.open_backups))
+        updates.addSettingCard(self._push_card('本地自检', FIF.SEARCH, 'JSON 历史自检与恢复',
+                                             '检查错字、位置重复和数量差异，预览后修正或恢复备份', self.w.audit_history))
         self.auto_software = CheckBox('独立版自动检查软件更新（启动时及每 6 小时）', self)
         self.auto_software.setChecked(bool(getattr(self.w, '_software_auto_enabled', True)))
         self.auto_software.toggled.connect(self.w.set_auto_software_updates)
-        self.update_card = self._push_card('更新数据', FIF.SYNC, '从 GitHub 更新公共资料',
-            '下载作者维护的词典、角色分类与头像；保留个人记录及自定义规则', self.w.update_public_data)
-        project.addSettingCard(self.update_card)
-        project.addSettingCard(self._push_card('导出资源包', FIF.DOCUMENT, '作者公共数据分发',
+        updates.addSettingCard(self._push_card('导出资源包', FIF.DOCUMENT, '作者公共数据分发',
             '导出词典、角色默认分类和头像；不含账号记录、UP 期次或日志', self.w.export_resources))
-        project.addSettingCard(self._push_card('导入资源包', FIF.FOLDER, '更新作者公共数据',
+        updates.addSettingCard(self._push_card('导入资源包', FIF.FOLDER, '更新作者公共数据',
             '用户可导入你分发的资源包，不必操作 Wiki', self.w.import_resources))
-        lay.addWidget(project)
+        lay.addWidget(updates)
         lay.addWidget(self.auto_software)
+        project = SettingCardGroup('项目反馈', self)
+        project.addSettingCard(self._push_card('打开 GitHub', FIF.LINK, 'AP-Url 项目地址',
+            'https://github.com/33kurumi/AP-Url', self.w.open_project))
+        project.addSettingCard(self._push_card('导出日志', FIF.DOCUMENT, '运行诊断日志',
+            '导出带时间、错误堆栈、逐页记录与环境信息的日志包', self.w.export_logs))
+        lay.addWidget(project)
         lay.addStretch(1)
 
     def _push_card(self, text, icon, title, content, fn):
@@ -395,18 +401,19 @@ class DataPage(QScrollArea):
 
     def refresh(self):
         from .banners import load as load_banners, load_policy
-        from .store import Store
+        from .store import Store, StateCorruptError
 
         store = Store(self.w.data_dir)
-        st = store.load_state(self.w.uid)
+        st = {'uid': self.w.uid, 'pools': {}}
         load_error = ''
         try:
+            st = store.load_state(self.w.uid)
             doc = store.load(self.w.uid)
             if not isinstance(doc, dict) or not isinstance(doc.get('records', []), list):
                 raise ValueError('records 应为记录数组')
             if not all(isinstance(r, dict) for r in doc.get('records', [])):
                 raise ValueError('记录数组中存在非对象条目')
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, StateCorruptError) as exc:
             doc, load_error = {'records': []}, str(exc)
         n = len(doc.get("records", []))
         self.stat.setText(
@@ -419,6 +426,16 @@ class DataPage(QScrollArea):
             self.stat.setText(self.stat.text() + '\n上次结束点：' + '；'.join(checkpoints))
         if load_error:
             self.stat.setText('档案读取失败，请使用下方「本地自检」：' + load_error)
+        pending = []
+        for pool, item in st.get('pools', {}).items():
+            if item.get('pending_scan'):
+                pages = item['pending_scan'].get('pages', [])
+                where = '、'.join(str(p) if p else '未知页码' for p in pages) or '结束点尚未对齐'
+                pending.append(f'{pool}：{where}')
+        if st.get('pending_manual_scan'):
+            pending.append('手动采集：存在无法定位的页面，请查看日志并重新完整采集')
+        if pending:
+            self.stat.setText(self.stat.text() + '\n部分字段待确认（可在分析页查看本次结果）：' + '；'.join(pending))
         scans = store.latest_scan_counts(self.w.uid)
         mismatches = [f'{pool}：本地 {sum(r.get("pool_category") == pool for r in doc.get("records", []))} / 上次完整扫描 {count}'
                       for pool, count in scans.items()
@@ -440,6 +457,7 @@ class MainWindow(FluentWindow):
         accounts = Store(self.data_dir).available_uids()
         self.uid = accounts[0] if accounts else ""
         self.worker: CollectWorker | None = None
+        self._manual_uid = ''
         self.resource_worker = None
         from .software_update import load_settings
         self._software_auto_enabled = load_settings(self.data_dir)
@@ -449,7 +467,6 @@ class MainWindow(FluentWindow):
         self._software_handoff_pending = False
         self._bottom_mode = False
         self._close_when_finished = False
-        self.report_path = self.data_dir / "report.html"
         self._prev_key: dict[int, bool] = {}
 
         self.home = HomePage(self)
@@ -458,12 +475,13 @@ class MainWindow(FluentWindow):
         self.analysis = AnalysisPage(self)
         self.addSubInterface(self.analysis, FIF.DOCUMENT, "抽卡分析")
         self.addSubInterface(self.home, FIF.PLAY, "采集")
-        self.addSubInterface(self.data, FIF.FOLDER, "数据", NavigationItemPosition.TOP)
+        self.addSubInterface(self.data, FIF.SETTING, "设置", NavigationItemPosition.TOP)
 
         self.resize(1120, 860)
         from .window_state import restore_window_state
         restore_window_state(self, self.data_dir)
-        self.setWindowTitle("蓝色星原 · 观测档案")
+        from . import __version__
+        self.setWindowTitle(f"蓝色星原 · 观测档案 v{__version__}")
         try:
             self.setMicaEffectEnabled(True)
         except Exception:
@@ -526,10 +544,16 @@ class MainWindow(FluentWindow):
         if not pools:
             self._toast("先选一个卡池", error=True)
             return
-        self.worker = CollectWorker(self.data_dir, self._cfg_with_ui(), self.home.current_mode(), pools)
+        cfg = self._cfg_with_ui()
+        manual_uid = getattr(self, '_manual_uid', '')
+        if manual_uid:
+            cfg['manual_uid'] = manual_uid
+            self._manual_uid = ''
+        self.worker = CollectWorker(self.data_dir, cfg, self.home.current_mode(), pools)
         self.worker.logSignal.connect(self.home.append_log)
         self.worker.okSignal.connect(self._on_ok)
         self.worker.errSignal.connect(self._on_err)
+        self.worker.uidRequired.connect(self._on_uid_required)
         self.worker.finished.connect(self._on_worker_finished)
         self.home.btn.setText("采集中…　F9 结束")
         self.home.bar.setVisible(True)
@@ -604,10 +628,11 @@ class MainWindow(FluentWindow):
         self._show_back()
         self.home.append_log("—— 结束 ——")
         self.home.close_log()
+        self.analysis.prefer_scan = True
         self.render_report(silent=True)
         self.switchTo(self.analysis)
         self.data.refresh()
-        self._toast(msg)
+        self._toast(msg, warning='待自动确认' in msg)
 
     def _on_err(self, msg: str):
         self._reset_ui()
@@ -615,6 +640,29 @@ class MainWindow(FluentWindow):
         self.home.append_log(msg)
         self.home.close_log()
         self._toast(msg, error=True)
+
+    def _on_uid_required(self):
+        if self._close_when_finished:
+            return
+        self._show_back()
+        QTimer.singleShot(0, self._prompt_for_uid)
+
+    def _prompt_for_uid(self):
+        # 等原线程彻底退出后再重启，避免两个采集任务同时存在。
+        if self.worker and self.worker.isRunning():
+            QTimer.singleShot(50, self._prompt_for_uid)
+            return
+        from .dialogs import UidDialog
+
+        dialog = UidDialog(self)
+        accepted = dialog.exec() == QDialog.Accepted
+        if accepted:
+            self._manual_uid = dialog.value
+            self.start_collect()
+        elif dialog.retry:
+            self.start_collect()
+        else:
+            self._toast('已取消采集，未写入任何档案')
 
     def _on_worker_finished(self):
         """兜底：不管从哪条路径退出，界面都要回来。"""
@@ -632,10 +680,10 @@ class MainWindow(FluentWindow):
         self.home.bar.stop()
         self.home.bar.setVisible(False)
 
-    def _toast(self, text: str, error: bool = False):
-        fn = InfoBar.error if error else InfoBar.success
+    def _toast(self, text: str, error: bool = False, warning: bool = False):
+        fn = InfoBar.error if error else InfoBar.warning if warning else InfoBar.success
         try:
-            fn(title="出错了" if error else "完成", content=text, orient=Qt.Horizontal,
+            fn(title="出错了" if error else "待核验" if warning else "完成", content=text, orient=Qt.Horizontal,
                isClosable=True, position=InfoBarPosition.TOP,
                duration=4000 if error else 3000, parent=self)
         except Exception:
@@ -728,11 +776,11 @@ class MainWindow(FluentWindow):
         self.data.software_card.setContent(f'发现 v{release.version} · 当前 v{__version__}' if release
             else f'当前 v{__version__} · 暂无更高版本的正式 Release')
         if release:
-            self.home.append_log(f'发现软件新版本 v{release.version}；可在数据页查看说明并下载。')
+            self.home.append_log(f'发现软件新版本 v{release.version}；可在设置页查看说明并下载。')
             if self._software_check_manual:
                 self._show_software_update(release)
             else:
-                InfoBar.info(title='发现软件更新', content=f'v{release.version} 已发布，可在「数据 → 软件版本更新」查看。',
+                InfoBar.info(title='发现软件更新', content=f'v{release.version} 已发布，可在「设置 → 软件版本更新」查看。',
                     duration=10000, position=InfoBarPosition.TOP, parent=self)
         elif self._software_check_manual:
             self._toast('当前已是最新版本，或作者尚未发布更高版本的正式 Release')
@@ -845,8 +893,9 @@ class MainWindow(FluentWindow):
             self._toast('修改已保存，上一份档案已备份')
 
     def open_backups(self):
-        directory = self.data_dir / 'backups'
-        directory.mkdir(exist_ok=True)
+        from .store import Store
+        directory = Store(self.data_dir).backups_dir(self.uid)
+        directory.mkdir(parents=True, exist_ok=True)
         os.startfile(str(directory))
 
     def update_public_data(self):
@@ -918,27 +967,15 @@ class MainWindow(FluentWindow):
         except Exception as exc:
             self._toast(f"分析加载失败：{exc}", error=True)
 
-    def export_report(self):
-        from .report import render
-        from .store import Store
-
-        try:
-            doc = Store(self.data_dir).load(self.uid)
-            self.report_path.write_text(render(doc, self.data_dir), encoding="utf-8")
-            self._toast(f"已导出 {self.report_path.name}")
-        except Exception as e:
-            self._toast(f"导出失败：{e}", error=True)
-        return self.report_path
-
     def open_report(self):
         self.render_report(silent=True)
         self.switchTo(self.analysis)
 
     def open_dir(self):
-        os.startfile(str(self.data_dir))
-
-    def reveal_records(self):
-        return self.analysis.locate_data_file()
+        from .store import Store
+        directory = Store(self.data_dir).records_path(self.uid).parent
+        directory.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(directory))
 
     def export_pool_image(self):
         return self.analysis.export_pool_image()

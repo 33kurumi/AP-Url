@@ -130,27 +130,61 @@ def group_rows(items, panel_w: int, col_centers: list[float], header_y: float | 
     out = []
     for group in rows:
         joined = [""] * len(col_px)
+        scores = [[] for _ in col_px]
+        boxes = [[] for _ in col_px]
         for c in group:
             joined[c["col"]] = (joined[c["col"]] + c["text"]) if joined[c["col"]] else c["text"]
+            scores[c["col"]].append(float(c.get('score', 0) or 0))
+            boxes[c["col"]].append((c['x0'], c['y0'], c['x1'], c['y1']))
         if not any(joined):
             continue
         x0 = min(c["x0"] for c in group)
         y0 = min(c["y0"] for c in group)
         x1 = max(c["x1"] for c in group)
         y1 = max(c["y1"] for c in group)
+        cell_boxes = []
+        for values in boxes:
+            cell_boxes.append((min(v[0] for v in values), min(v[1] for v in values),
+                               max(v[2] for v in values), max(v[3] for v in values)) if values else None)
         out.append({
             "cells": joined,
+            "scores": [min(values) if values else 0.0 for values in scores],
+            "cell_boxes": cell_boxes,
             "bbox": (x0, y0, x1, y1),
             "cy": (y0 + y1) / 2,
         })
 
-    # 只保留「名称」列有内容的行，并丢掉表头行本身
+    # 名称列漏检不能让真实抽卡行消失；时间及其他列仍可证明该行存在。
     return [
         r for r in out
-        if r["cells"][1].strip()
+        if (r["cells"][1].strip() or r["cells"][3].strip())
         and r["cells"][2].strip() != "卡池名称"
         and r["cells"][3].strip() != "抽卡时间"
     ]
+
+
+def text_row_centers(panel, header_y):
+    """从名称/时间区域的文字笔画独立数行，避免只依赖 OCR 检测框。"""
+    h, w = panel.shape[:2]
+    y0 = max(int(h * .32), int((header_y or 0) + h * .045))
+    y1 = int(h * .765)
+    if y1 <= y0 or w < 100:
+        return []
+    gray = cv2.cvtColor(panel[y0:y1], cv2.COLOR_BGR2GRAY)
+    block = max(15, int(h * .045) | 1)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                               cv2.THRESH_BINARY_INV, block, 9)
+    mask = np.zeros_like(ink)
+    for left, right in ((.36, .60), (.78, .93)):
+        mask[:, int(w * left):int(w * right)] = ink[:, int(w * left):int(w * right)]
+    counts = np.count_nonzero(mask, axis=1)
+    active = ((counts >= max(8, int(w * .008))) & (counts < w * .39 * .7)).astype(np.uint8)
+    active = cv2.morphologyEx(active[:, None], cv2.MORPH_CLOSE,
+                             np.ones((max(3, int(h * .007)), 1), np.uint8))[:, 0]
+    edges = np.diff(np.r_[0, active, 0].astype(np.int16))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    return [y0 + (a + b) / 2 for a, b in zip(starts, ends)
+            if max(6, h * .009) <= b - a <= h * .065]
 
 
 def row_bg_color(img_panel: np.ndarray, bbox, pad: int = 6) -> tuple[int, int, int]:

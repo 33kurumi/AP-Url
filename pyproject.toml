@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apurl"
-version = "0.1.1"
+version = "0.1.2"
 description = "蓝色星原：旅谣 观测记录读屏采集器 (screen-OCR gacha history collector)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,3 @@ apurl = "apurl.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["apurl*"]
-
-[tool.setuptools.package-data]
-apurl = ["templates/*.html"]

@@ -34,9 +34,12 @@ def prepare_seed():
     with zipfile.ZipFile(archive) as z:
         allowed = json.loads(z.read('manifest.json'))['files']
         for relative in allowed:
-            path = seed / 'data' / Path(*PurePosixPath(relative).parts)
+            path = seed / 'data' / 'templates' / Path(*PurePosixPath(relative).parts)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(z.read(relative))
+    example = ROOT / 'data' / 'templates' / 'json-import-example.json'
+    if example.is_file():
+        (seed / 'data' / 'templates' / example.name).write_bytes(example.read_bytes())
     licenses = seed / 'licenses'
     licenses.mkdir(parents=True, exist_ok=True)
     notices = ['AP-Url third-party components', '',
@@ -133,7 +136,7 @@ def main():
             source = ROOT / relative
             if relative == 'AP-Url.exe' or not source.is_file() or source.is_symlink():
                 continue
-            if relative.startswith('data/') and relative not in ('data/mappings.json', 'data/avatars.json'):
+            if relative.startswith('data/') and relative not in ('data/templates/mappings.json', 'data/templates/avatars.json', 'data/templates/json-import-example.json'):
                 continue
             if relative.startswith(('bin/', 'runtime/', 'build/', 'dist/', 'release-artifacts/')):
                 continue

@@ -19,6 +19,7 @@ class AuditDialog(DarkDialog):
         self.changed = False
         self.pending_restore = None
         self.pending_restore_state = None
+        self.restore_hashes = None
         self.setWindowTitle('本地 JSON 历史自检 · 建议需确认')
         self.setStyleSheet(DARK)
         self.resize(1100, 780)
@@ -59,6 +60,8 @@ class AuditDialog(DarkDialog):
     def invalidate(self, *_):
         self.confirm.setEnabled(False)
         self.pending_restore = None
+        self.pending_restore_state = None
+        self.restore_hashes = None
 
     def scan(self):
         self.invalidate()
@@ -122,11 +125,8 @@ class AuditDialog(DarkDialog):
                 if file_digest(self.store, self.uid) != self.digest:
                     raise ValueError('档案已改变，请重新选择备份')
                 doc = self.pending_restore
-                self.store.save(doc, self.uid)
-                state = self.pending_restore_state or self.store.load_state(self.uid)
-                for pool in POOL_CATEGORIES:
-                    state.setdefault('pools', {}).setdefault(pool, {})['count'] = sum(r.get('pool_category') == pool for r in doc['records'])
-                self.store.save_state(state, self.uid)
+                self.store.restore_pair(doc, self.pending_restore_state, self.uid,
+                                        expected_hashes=self.restore_hashes)
             else:
                 apply_fixes(self.store, self.uid, self.selected(), self.digest)
             self.changed = True
@@ -136,7 +136,7 @@ class AuditDialog(DarkDialog):
 
     def restore(self):
         from pathlib import Path
-        path, _ = QFileDialog.getOpenFileName(self, '选择历史记录备份', str(self.store.dir / 'backups'), '记录 JSON (records*.json)')
+        path, _ = QFileDialog.getOpenFileName(self, '选择历史记录备份', str(self.store.backups_dir(self.uid)), '记录 JSON (records*.json)')
         if not path:
             return
         try:
@@ -151,6 +151,7 @@ class AuditDialog(DarkDialog):
             if not isinstance(self.pending_restore_state, dict):
                 self.pending_restore_state = None
             self.digest = file_digest(self.store, self.uid)
+            self.restore_hashes = self.store.file_hashes(self.uid)
             self.diff.setPlainText(f'恢复预览\n来源：{Path(path).name}\nUID：{self.uid}\n记录数：{len(doc["records"])}')
             self.confirm.setText('备份当前文件并恢复此版本')
             self.confirm.setEnabled(True)

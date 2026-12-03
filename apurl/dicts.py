@@ -4,10 +4,11 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from .paths import asset, data_dir
+from .data_layout import settings_file
 
 DATA_DIR = data_dir()                       # 用户数据（可写）
-ASSET_DATA = asset("data")                  # 包内词典（只读）
-LEARNED_PATH = DATA_DIR / "learned_names.json"
+ASSET_DATA = asset("data/templates")        # 包内词典（只读）
+LEARNED_PATH = DATA_DIR / 'settings' / "learned_names.json"
 
 
 def _ratio(a: str, b: str) -> float:
@@ -36,11 +37,14 @@ class Dictionary:
         self.category_names = list(self.categories.values())
         self.pool_names = sorted({v["name"] for v in self.pools.values()})
         self.item_names = sorted({v["name"] for v in self.items.values()})
+        self.known_stars = {v['name']: int(v.get('stars', 0)) for v in self.items.values()
+                            if v.get('name') and int(v.get('stars', 0) or 0) in (3, 4, 5)}
 
         self._learned: set[str] = set()
-        if LEARNED_PATH.exists():
+        learned = settings_file(DATA_DIR, 'learned_names.json')
+        if learned.exists():
             try:
-                self._learned = set(json.loads(LEARNED_PATH.read_text(encoding="utf-8")))
+                self._learned = set(json.loads(learned.read_text(encoding="utf-8")))
             except Exception:
                 self._learned = set()
 
@@ -101,12 +105,16 @@ class Dictionary:
             return False
         self._learned.add(name)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        LEARNED_PATH.write_text(
+        settings_file(DATA_DIR, 'learned_names.json', write=True).write_text(
             json.dumps(sorted(self._learned), ensure_ascii=False, indent=1), encoding="utf-8"
         )
         return True
 
     # ---------------- 查询 ----------------
+    def item_stars(self, name: str) -> int:
+        """已确认的目录星级只校正属性；抽卡位置仍由页行与顺序决定。"""
+        return self.known_stars.get(name.strip(), 0)
+
     def pool_for_category(self, category: str) -> str:
         """分类 → 该分类下唯一的池名（1:1 对应）。"""
         for cid, name in self.categories.items():

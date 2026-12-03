@@ -167,7 +167,7 @@ class TestInsights(unittest.TestCase):
             page._mode_changed(2); app.processEvents()
             table = page.body.findChild(QTableWidget, 'poolStatistics')
             self.assertEqual([table.item(i, 0).text() for i in range(table.rowCount())],
-                             ['弦定观测', '羁点观测', '角色常驻', '武器常驻'])
+                             ['弦定观测', '羁点观测', '角色常驻', '灵子常驻'])
             self.assertEqual(len(page.body.findChildren(DistributionChart)), 1)
             self.assertEqual(len(page.body.findChildren(ActivityChart)), 1)
             page.grab()  # 图表的绘制路径也必须可执行。

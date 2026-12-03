@@ -1,13 +1,14 @@
 """独立保存窗口几何信息，避免与分析页偏好互相覆盖。"""
 import json
 from pathlib import Path
+from .data_layout import settings_file
 
 from PySide6.QtCore import QByteArray, Qt
 
 
 def restore_window_state(window, data_dir):
     try:
-        state = json.loads((Path(data_dir) / 'window-state.json').read_text('utf-8'))
+        state = json.loads(settings_file(data_dir, 'window-state.json').read_text('utf-8'))
         raw = bytes.fromhex(state['geometry'])
         if not raw or len(raw) > 4096 or not window.restoreGeometry(QByteArray(raw)):
             return False
@@ -21,7 +22,7 @@ def restore_window_state(window, data_dir):
 
 
 def save_window_state(window, data_dir):
-    path = Path(data_dir) / 'window-state.json'
+    path = settings_file(data_dir, 'window-state.json', write=True)
     state = dict(geometry=bytes(window.saveGeometry()).hex(),
                  maximized=bool(window.windowState() & Qt.WindowMaximized))
     temporary = path.with_suffix('.tmp')

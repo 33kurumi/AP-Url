@@ -10,6 +10,13 @@ data/records.json
 data/records.*.json
 data/state.json
 data/state.*.json
+data/user/
+data/settings/
+data/ocr-samples/
+data/.transactions/
+data/.store.lock
+data/.records*.tmp
+data/.state*.tmp
 data/learned_names.json
 data/report.html
 data/debug/
@@ -21,7 +28,7 @@ shots/
 *.log
 config.local.yaml
 
-# 头像缓存：从 wiki 拉的图，不进仓库（映射表 data/avatars.json 要入库）
+# 头像缓存不进仓库；公共映射表 data/templates/avatars.json 保留跟踪
 data/avatars/
 
 # 限定角色名单属于个人设置
@@ -39,8 +46,16 @@ data/updates/
 data/resources/
 data/public-resources-*.zip
 
-# 作者个人操作指南及本机解释器路径
+# 作者个人操作指南、本地项目上下文及本机解释器路径
 docs/operation-guide.local.md
+docs/gpt/operation-guide.local.md
+docs/PROJECT_CONTEXT.local.md
+docs/gpt/temp/
+# 未用于公开 README 的实际截图仅在本机保留，避免误提交 UID 或重复界面。
+docs/images/analysis-cards.png
+docs/images/analysis-statistics.png
+docs/images/data-management.png
+docs/images/data-settings.png
 python.txt
 
 # 依赖下载缓存和工具打包产物（public-data/*.zip 必须保留跟踪）

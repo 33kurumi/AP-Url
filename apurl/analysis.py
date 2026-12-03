@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (
 
 from .banners import load as load_banners, load_policy
 from .models import POOL_CATEGORIES
+from .gacha_probability import ROLE, RULES
 from .report import build_stats, load_avatars
-from .store import Store
+from .store import Store, StateCorruptError
 from qfluentwidgets import FlowLayout
 from .analysis_charts import DistributionChart, ActivityChart
 from .zoom_view import ZoomScrollArea
@@ -76,11 +77,17 @@ def panel(name="panel"):
 
 
 class PityBar(QWidget):
-    def __init__(self, count, pending=False):
+    def __init__(self, count, pending=False, pool=''):
         super().__init__()
         self.count, self.pending = count, pending
+        self.limit = RULES.get(pool, ROLE).hard
         self.setMinimumHeight(42)
         self.setMinimumWidth(160)
+        self.setToolTip(f'条形长度按该卡池 {self.limit} 抽保底计算')
+
+    def fill_width(self, available_width):
+        return min(available_width - 2, max(6 if self.pending else 80,
+                                           (available_width - 2) * min(self.count / self.limit, 1)))
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -91,8 +98,7 @@ class PityBar(QWidget):
             painter.drawText(self.rect().adjusted(12, 0, 0, 0), Qt.AlignVCenter, '待完整校准')
             return
         color = "#44bf83" if self.count < 45 else "#edbd46" if self.count < 65 else "#ef6268"
-        width = min(self.width() - 2, max(6 if self.pending else 80,
-                                       (self.width() - 2) * min(self.count / 80, 1)))
+        width = self.fill_width(self.width())
         rect = QRectF(0, 4, width, self.height() - 8)
         path = QPainterPath()
         path.addRoundedRect(rect, 7, 7)
@@ -154,6 +160,9 @@ class AnalysisPage(ZoomScrollArea):
         self.mode = 0
         self.pool_index = 0
         self.stats = {}
+        self.prefer_scan = True
+        self.viewing_scan = False
+        self.quality_message = ''
         self._restoring_zoom = True
         preferences = self._preferences()
         try:
@@ -169,14 +178,16 @@ class AnalysisPage(ZoomScrollArea):
         self._restoring_zoom = False
 
     def _preferences(self):
+        from .data_layout import settings_file
         try:
-            value = json.loads((Path(self.w.data_dir) / 'ui_preferences.json').read_text('utf-8'))
+            value = json.loads(settings_file(self.w.data_dir, 'ui_preferences.json').read_text('utf-8'))
             return value if isinstance(value, dict) else {}
         except (OSError, ValueError):
             return {}
 
     def _save_preferences(self, **changes):
-        path = Path(self.w.data_dir) / 'ui_preferences.json'
+        from .data_layout import settings_file
+        path = settings_file(self.w.data_dir, 'ui_preferences.json', write=True)
         value = self._preferences()
         value.update(changes)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,15 +234,41 @@ class AnalysisPage(ZoomScrollArea):
         store = Store(self.w.data_dir)
         self.avatars = load_avatars(self.w.data_dir)
         self.load_error = ''
+        latest = None
+        self.viewing_scan = False
+        self.quality_message = ''
         try:
-            self.stats = build_stats(store.load(self.w.uid), load_banners(self.w.data_dir), load_policy(self.w.data_dir))
-        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            archive = store.load(self.w.uid)
+            from .scan_results import load_scan_result
+            latest = load_scan_result(self.w.data_dir, self.w.uid)
+            if latest and (not latest.get('scan_preview') or latest.get('archive_hash') != archive._storage_token['records']):
+                latest = None
+            self.viewing_scan = bool(latest and self.prefer_scan)
+            document = latest if self.viewing_scan else archive
+            try:
+                self.stats = build_stats(document, load_banners(self.w.data_dir), load_policy(self.w.data_dir))
+            except (ValueError, TypeError, AttributeError, KeyError):
+                if not self.viewing_scan:
+                    raise
+                # 结果视图属于派生数据；它损坏时仍应能打开正式档案。
+                latest = None
+                self.viewing_scan = False
+                self.stats = build_stats(archive, load_banners(self.w.data_dir), load_policy(self.w.data_dir))
+            if self.viewing_scan:
+                incomplete = [pool for pool, value in latest.get('scan_results', {}).items() if not value.get('complete')]
+                unknown = self.stats.get('totals', {}).get('unknown', 0)
+                self.quality_message = (f'本次已读结果已保留：{unknown} 条星级尚未确认，只有受影响的出金区间暂不计算。'
+                    '可确认的结果正常展示；其他卡池保留已保存历史。' +
+                    ('读取不完整的卡池：' + '、'.join(incomplete) + '，条目数不代表完整抽数。' if incomplete else '当前窗口页数已核对。'))
+                if latest.get('unassigned_frames'):
+                    self.quality_message += f'另有 {latest["unassigned_frames"]} 个无法定位画面，未当成抽卡次数。'
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, StateCorruptError) as exc:
             self.stats = {'empty': True}
             self.load_error = str(exc)
         head = QWidget()
         row = QHBoxLayout(head)
         row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(label("观测档案", 23, bold=True))
+        row.addWidget(label("本次识别结果" if self.viewing_scan else "观测档案", 23, bold=True))
         row.addStretch()
         details = dark_combo()
         details.addItems(['隐藏条目小字', '显示出金详情', '显示四星角色数'])
@@ -255,10 +292,16 @@ class AnalysisPage(ZoomScrollArea):
         tools = QWidget()
         controls = QHBoxLayout(tools)
         controls.setContentsMargins(0, 0, 0, 0)
+        if latest:
+            view = dark_combo()
+            view.addItems(['本次识别结果', '已保存历史档案'])
+            view.setCurrentIndex(0 if self.prefer_scan else 1)
+            view.currentIndexChanged.connect(self._result_view_changed)
+            controls.addWidget(view)
         locate = QPushButton('定位数据文件')
         locate.clicked.connect(self.locate_data_file)
         controls.addWidget(locate)
-        export = QPushButton('导出五池长图')
+        export = QPushButton('导出完整长图')
         export.setEnabled(not self.stats.get('empty'))
         export.clicked.connect(self.export_pool_image)
         controls.addWidget(export)
@@ -279,7 +322,7 @@ class AnalysisPage(ZoomScrollArea):
         if self.stats.get("empty"):
             box, layout = panel()
             layout.addWidget(label('档案暂时无法读取' if self.load_error else "还没有观测记录", 26, GOLD, True))
-            notice = label(f'请到「数据 → 本地自检」检查或恢复备份：{self.load_error}' if self.load_error else
+            notice = label(f'请到「设置 → 本地自检」检查或恢复备份：{self.load_error}' if self.load_error else
                            "在「采集」页导入后，抽卡分析会直接显示在这里。", 14, DIM)
             notice.setWordWrap(True)
             layout.addWidget(notice)
@@ -287,8 +330,27 @@ class AnalysisPage(ZoomScrollArea):
             self.layout.addStretch()
             return
         self.layout.addWidget(self._hero())
+        try:
+            state = store.load_state(self.w.uid)
+            pending = [pool for pool, item in state.get('pools', {}).items() if item.get('pending_scan')]
+            if state.get('pending_manual_scan'):
+                pending.append('无法定位的手动页面')
+            message = ('有采集结果尚未入库：' + '、'.join(pending) +
+                       '。可切换查看本次识别结果，已确认历史会保留。') if pending else ''
+        except (OSError, ValueError, StateCorruptError) as exc:
+            message = f'档案状态需要核验：{exc}。请到设置页自检或恢复备份。'
+        if self.viewing_scan:
+            message = self.quality_message
+        if message:
+            notice = label(message, 12, GOLD)
+            notice.setWordWrap(True)
+            self.layout.addWidget(notice)
         if self.stats.get('unverified_pools'):
-            notice = label('以下旧 OCR 档案尚无可靠抽卡序号，出金间隔暂不显示：' + '、'.join(self.stats['unverified_pools']) + '。请完整重扫校准；当前记录条数仅表示档案条数。', 12, GOLD)
+            text = ('这些卡池的位置证据尚不连续：' + '、'.join(self.stats['unverified_pools']) +
+                    '。已读条目保留，条目数不代表完整抽数。') if self.viewing_scan else (
+                    '以下旧 OCR 档案尚无可靠抽卡序号，出金间隔暂不显示：' + '、'.join(self.stats['unverified_pools']) +
+                    '。请完整重扫校准；当前记录条数仅表示档案条数。')
+            notice = label(text, 12, GOLD)
             notice.setWordWrap(True)
             self.layout.addWidget(notice)
         modes = QWidget()
@@ -310,6 +372,10 @@ class AnalysisPage(ZoomScrollArea):
         footer.setWordWrap(True)
         self.layout.addWidget(footer)
         self.layout.addStretch()
+
+    def _result_view_changed(self, index):
+        self.prefer_scan = index == 0
+        self.refresh()
 
     def _account_changed(self, _index):
         self.w.uid = self.accounts.currentData() or ""
@@ -348,13 +414,13 @@ class AnalysisPage(ZoomScrollArea):
         title = label(totals["grade"], 34, GOLD, True)
         title.setWordWrap(True)
         main.addWidget(title)
-        for text, value, unit in [("总抽卡数", totals["pulls"], "抽"),
+        for text, value, unit in [("当前展示条目" if self.viewing_scan else "总抽卡数", totals["pulls"], "条" if self.viewing_scan else "抽"),
                                   ("平均出金", totals["avg_pity"] or "—", "抽/金"),
-                                  ("五星总数", totals["five"], "金")]:
+                                  ("已确认五星" if totals.get('unknown') else "五星总数", totals["five"], "金")]:
             line = QHBoxLayout()
             caption = label(text, 15, "#b8c3de")
             if text == '平均出金':
-                caption.setToolTip('排除新手池；已完成出金区间抽数之和 / 对应五星数。')
+                caption.setToolTip('排除新手池；仅统计已确认的完整出金区间，未知区间不参与平均。')
             line.addWidget(caption)
             line.addWidget(label(f"{value} {unit}", 23, GOLD, True))
             line.addStretch()
@@ -404,12 +470,10 @@ class AnalysisPage(ZoomScrollArea):
         tile.setToolTip(f'{five["pool"]} · {five["time"]}' if five else '当前档案没有这类五星记录')
         return tile
 
-    def _summary(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(16)
+    def _five_star_roster(self):
+        """五星汇总同时服务于普通分析页和完整长图，始终使用当前账号数据。"""
         roster, roster_layout = panel()
+        roster.setProperty('exportSection', 'fiveStarRoster')
         banner = self.stats["banner"]
         text = f"已获得五星 {self.stats['totals']['five']} 个"
         text += f"  ·  限定 {banner['limited']} 个  ·  常驻 {banner['standard']} 个"
@@ -426,7 +490,14 @@ class AnalysisPage(ZoomScrollArea):
             avatars.addLayout(item)
         avatars.addStretch()
         roster_layout.addLayout(avatars)
-        layout.addWidget(roster)
+        return roster
+
+    def _summary(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        layout.addWidget(self._five_star_roster())
         history, history_layout = panel()
         tabs = ScrollTabBar()
         tabs.setDrawBase(False)
@@ -461,13 +532,13 @@ class AnalysisPage(ZoomScrollArea):
         self.history_layout.addWidget(label(
             f"共 {pool.get('pulls', 0)} 抽 · {pool.get('five', 0)} 金    平均 {pool.get('avg_pity') or '—'} 抽", 13, DIM))
         self.history_layout.addWidget(self._pull_row("?", pool.get("current_pity", 0), pending=True,
-                                                     four=pool.get('current_four_characters', {})))
+                                                     four=pool.get('current_four_characters', {}), pool=category))
         for five in reversed(self.stats["fives"]):
             if five["pool"] == category:
-                self.history_layout.addWidget(self._pull_row(five["name"], five["pity"], five=five))
+                self.history_layout.addWidget(self._pull_row(five["name"], five["pity"], five=five, pool=category))
         self.history_layout.addWidget(label("● 欧（<45 抽）    ● 平（45–64 抽）    ● 非（≥65 抽）", 11, DIM))
 
-    def _pull_row(self, name, count, pending=False, five=None, four=None):
+    def _pull_row(self, name, count, pending=False, five=None, four=None, pool=''):
         widget = QWidget()
         row = QHBoxLayout(widget)
         row.setContentsMargins(0, 2, 0, 2)
@@ -475,7 +546,7 @@ class AnalysisPage(ZoomScrollArea):
         row.addWidget(self.avatar(name, 50))
         content = QVBoxLayout()
         content.setSpacing(1)
-        content.addWidget(PityBar(count, pending))
+        content.addWidget(PityBar(count, pending, pool))
         if five and self.row_detail == 1:
             badge = " · UP" if five["limited"] else " · 歪" if five["off"] else ""
             content.addWidget(label(f"{name}{badge}  ·  {five['time']}", 11, DIM))
@@ -507,7 +578,8 @@ class AnalysisPage(ZoomScrollArea):
             header = QHBoxLayout()
             avg = p.get('avg_pity', 0)
             from .report import _grade
-            grade = '待校准' if p and not p.get('sequence_verified', True) else _grade(avg)[0] if p.get('five') else '欧非守恒'
+            grade = ('部分待确认' if p.get('unknown') or (p.get('five') and not avg) else '待校准' if p and not p.get('sequence_verified', True)
+                     else _grade(avg)[0] if avg else '欧非守恒')
             badge = label(grade, 17, '#332607', True)
             badge.setStyleSheet(badge.styleSheet() + 'background:#efbf61;border-radius:12px;padding:8px 12px;')
             header.addWidget(badge)
@@ -579,7 +651,7 @@ class AnalysisPage(ZoomScrollArea):
         table.setAlternatingRowColors(True)
         table.setMinimumHeight(60 + len(pools) * 42)
         for index, p in enumerate(pools):
-            for col, value in enumerate(['武器常驻' if p['name'] == '灵子常驻' else p['name'], p['pulls'], p['five'], p['four'],
+            for col, value in enumerate(['灵子常驻' if p['name'] == '灵子常驻' else p['name'], p['pulls'], p['five'], p['four'],
                                          p['avg_pity'] or '—', p['current_pity']]):
                 item = QTableWidgetItem(str(value) if value is not None else '—')
                 item.setTextAlignment(Qt.AlignCenter)
@@ -595,7 +667,7 @@ class AnalysisPage(ZoomScrollArea):
         rate_flow.setHorizontalSpacing(24)
         rate_flow.setVerticalSpacing(8)
         rate_flow.addWidget(label(f"不歪率 {banner['up_rate']}%" if banner['judged'] else '不歪率 —（尚无可判定记录）', 13, DIM))
-        for text in ['角色池期望 58.3抽', '武器池期望 46.7抽']:
+        for text in ['角色池期望 58.3抽', '灵子池期望 46.7抽']:
             item = label(text, 13, GOLD)
             item.setToolTip('固定参考期望值；不代表本账号的实际平均出金。')
             rate_flow.addWidget(item)
@@ -614,19 +686,38 @@ class AnalysisPage(ZoomScrollArea):
         layout.setContentsMargins(22, 20, 22, 20) if exporting else layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(16)
         if exporting:
-            layout.addWidget(label('观测档案 · 五池抽卡总结', 24, GOLD, True))
+            header = QWidget()
+            header_layout = QHBoxLayout(header)
+            header_layout.setContentsMargins(0, 0, 0, 0)
+            title = label('蓝色星原 · 本次识别结果' if self.viewing_scan else '蓝色星原 · 抽卡分析', 24, GOLD, True)
+            title.setObjectName('exportTitle')
+            uid = label(f'UID：{self.w.uid or "未标注"}', 13, DIM)
+            uid.setObjectName('exportUid')
+            header_layout.addWidget(title)
+            header_layout.addStretch()
+            header_layout.addWidget(uid, 0, Qt.AlignRight | Qt.AlignVCenter)
+            layout.addWidget(header)
+            if self.viewing_scan:
+                notice = label(self.quality_message, 12, GOLD)
+                notice.setWordWrap(True)
+                layout.addWidget(notice)
+            overview = self._hero()
+            overview.setProperty('exportSection', 'overview')
+            layout.addWidget(overview)
+            layout.addWidget(self._five_star_roster())
         by_name = {p['name']: p for p in self.stats['pools']}
         for category in POOL_CATEGORIES:
             summary, section = panel()
             summary.setProperty('poolCategory', category)
+            summary.setProperty('exportSection', 'pool')
             section.addWidget(label(category, 18, GOLD, True))
             pool = by_name.get(category, {})
             section.addWidget(label(f"共 {pool.get('pulls', 0)} 抽 · {pool.get('five', 0)} 金 · 平均出金 {pool.get('avg_pity') or '—'} 抽", 13, DIM))
             section.addWidget(self._pull_row('?', pool.get('current_pity', 0), pending=True,
-                                           four=pool.get('current_four_characters', {})))
+                                           four=pool.get('current_four_characters', {}), pool=category))
             for five in reversed(self.stats['fives']):
                 if five['pool'] == category:
-                    section.addWidget(self._pull_row(five['name'], five['pity'], five=five))
+                    section.addWidget(self._pull_row(five['name'], five['pity'], five=five, pool=category))
             layout.addWidget(summary)
         if exporting:
             layout.addWidget(label('最新记录在上 · ' + str(self.stats.get('exported_at', '')), 11, DIM))
@@ -661,8 +752,8 @@ class AnalysisPage(ZoomScrollArea):
             return
         folder = Path(self.w.data_dir) / 'exports'
         folder.mkdir(parents=True, exist_ok=True)
-        path, _ = QFileDialog.getSaveFileName(self, '导出五个卡池的完整长截图',
-            str(folder / f'gacha-pools-{datetime.now():%Y%m%d-%H%M%S}.png'), 'PNG 图片 (*.png)')
+        path, _ = QFileDialog.getSaveFileName(self, '导出完整抽卡分析长图',
+            str(folder / f'gacha-analysis-{datetime.now():%Y%m%d-%H%M%S}.png'), 'PNG 图片 (*.png)')
         if not path:
             return
         if not path.lower().endswith('.png'):
@@ -670,7 +761,7 @@ class AnalysisPage(ZoomScrollArea):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             result = self.export_pool_image_to(path)
-            self._notify(f'已导出五池完整长图（{result["width"]}×{result["height"]}）：{path}')
+            self._notify(f'已导出完整分析长图（{result["width"]}×{result["height"]}）：{path}')
         except Exception as exc:
             self._notify(f'长图导出失败：{exc}', error=True)
         finally:
@@ -691,7 +782,7 @@ class AnalysisPage(ZoomScrollArea):
         row.addWidget(legend, 1)
         chart = DistributionChart(self.stats['fives'])
         d = chart.distribution
-        sample = label(f'不含新手池 · 样本 {d["samples"]} 金（角色 {d["role"]} / 武器 {d["weapon"]}）', 12, DIM)
+        sample = label(f'不含新手池 · 样本 {d["samples"]} 金（角色 {d["role"]} / 灵子 {d["weapon"]}）', 12, DIM)
         sample.setWordWrap(True)
         sample.setMinimumWidth(0)
         sample.setAlignment(Qt.AlignRight | Qt.AlignVCenter)

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -27,8 +26,7 @@ class Finding:
 
 
 def file_digest(store, uid):
-    path = store.records_path(uid)
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else ''
+    return store.file_hashes(uid)['records'] or ''
 
 
 def inspect_history(doc: dict, data_dir, expected_counts=None) -> list[Finding]:
@@ -128,17 +126,17 @@ def preview_fixes(doc, findings):
 
 
 def apply_fixes(store: Store, uid, findings, expected_digest):
-    if file_digest(store, uid) != expected_digest:
+    current = store.load(uid)
+    if (current._storage_token['records'] or '') != expected_digest:
         raise ValueError('档案在自检后发生变化，请重新自检后再确认')
     selected = [f for f in findings if f.changes or f.delete]
     if not selected:
         raise ValueError('没有选择可执行的修改')
-    doc = preview_fixes(store.load(uid), selected)
+    doc = preview_fixes(current, selected)
     doc['exported_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
-    store.save(doc, uid)
     state = store.load_state(uid)
     for pool in POOL_CATEGORIES:
         state.setdefault('pools', {}).setdefault(pool, {})['count'] = sum(r.get('pool_category') == pool for r in doc['records'])
     state['last_audit_at'] = doc['exported_at']
-    store.save_state(state, uid)
+    store.save_pair(doc, state, uid)
     return doc

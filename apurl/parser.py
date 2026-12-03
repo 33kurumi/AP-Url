@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .dicts import Dictionary
-from .layout import FALLBACK_COLS, detect_header, find_panel, group_rows, row_bg_color
-from .models import Page, Record
+from .layout import FALLBACK_COLS, detect_header, find_panel, group_rows, row_bg_color, text_row_centers
+from .models import Page, Record, VALID_STARS
 from .ocr import OcrEngine
 
 FULL2HALF = str.maketrans({"（": "(", "）": ")", "：": ":", "／": "/", "－": "-", "　": " "})
-STAR_RE = re.compile(r"\(\s*([0-9])\s*星\s*\)")
+FULL2HALF.update(str.maketrans("０１２３４５６７８９", "0123456789"))
+STAR_RE = re.compile(r"\(\s*([0-9]+)\s*星\s*\)")
 TIME_RE = re.compile(r"(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\s*(\d{1,2}):(\d{2})")
 TIME_COMPACT = re.compile(r"(20\d{2})(\d{2})(\d{2})(\d{2}):(\d{2})")
 UID_RE = re.compile(r"UID[:：]?(\d{6,})", re.I)
@@ -52,20 +54,85 @@ def read_uid(img: np.ndarray, engine: OcrEngine) -> str:
 
 
 def normalize_time(text: str) -> str:
-    """把各种 OCR 变形统一成 YYYY-MM-DD HH:MM。
-
-    实测变形：「2026-11-2712:22」「2026-11-27 12:22」「2026-11-2701:48」。
-    """
+    """把 OCR 变形统一成 YYYY-MM-DD HH:MM，并拒绝不存在的日期或时间。"""
     t = text.translate(FULL2HALF).replace(" ", "")
-    m = TIME_RE.search(t)
-    if m:
-        y, mo, d, hh, mm = m.groups()
-        return f"{y}-{int(mo):02d}-{int(d):02d} {int(hh):02d}:{mm}"
-    m = TIME_COMPACT.search(t)
-    if m:
-        y, mo, d, hh, mm = m.groups()
-        return f"{y}-{mo}-{d} {hh}:{mm}"
+    for pattern in (TIME_RE, TIME_COMPACT):
+        m = pattern.search(t)
+        if not m:
+            continue
+        y, mo, d, hh, mm = (int(value) for value in m.groups())
+        try:
+            datetime(y, mo, d, hh, mm)
+        except ValueError:
+            return ""
+        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}"
     return ""
+
+
+def _reread_cell(engine: OcrEngine, panel_img: np.ndarray, row: dict, column: int, validator=None) -> str:
+    """只对异常字段做原图、放大和对比度单行 OCR；不点击或改变页码。"""
+    if not hasattr(engine, 'read_line'):
+        return ""
+    boxes = row.get('cell_boxes', [])
+    if column >= len(boxes) or boxes[column] is None:
+        return ""
+    x0, y0, x1, y1 = (int(v) for v in boxes[column])
+    h, w = panel_img.shape[:2]
+    pad = 4
+    crop = panel_img[max(0, y0 - pad):min(h, y1 + pad), max(0, x0 - pad):min(w, x1 + pad)]
+    if crop.size == 0:
+        return ""
+    # 只处理异常的小区域；正常页面不增加整张 OCR。
+    variants = [crop, cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)]
+    gray = cv2.cvtColor(variants[-1], cv2.COLOR_BGR2GRAY)
+    variants.append(cv2.cvtColor(cv2.createCLAHE(clipLimit=2, tileGridSize=(4, 4)).apply(gray), cv2.COLOR_GRAY2BGR))
+    for variant in variants:
+        try:
+            value = engine.read_line(variant).strip()
+            if value and (validator is None or validator(value)):
+                return value
+        except Exception:
+            continue
+    return ""
+
+
+def _cell_boxes(row, cols, width):
+    bounds = [int(width * .19), *[int(width * (a + b) / 2) for a, b in zip(cols, cols[1:])], int(width * .95)]
+    boxes = row.setdefault('cell_boxes', [None] * 4)
+    for col in range(4):
+        if boxes[col] is None:
+            boxes[col] = (bounds[col], row['bbox'][1], bounds[col + 1], row['bbox'][3])
+
+
+def _recover_visual_rows(rows, panel_img, engine, dic, cols, header_y, position):
+    """用独立文字行位置补漏检行；不凭页数伪造名称或星级。"""
+    h, w = panel_img.shape[:2]
+    centers = text_row_centers(panel_img, header_y)
+    if not 1 <= len(centers) <= 5:
+        return rows, False
+    tolerance = max(8, h * .022)
+    if any(min(abs(row['cy'] - y) for y in centers) > tolerance for row in rows):
+        return rows, False
+    result = []
+    for center in centers:
+        matched = [row for row in rows if abs(row['cy'] - center) <= tolerance]
+        if len(matched) > 1:
+            return rows, False
+        if matched:
+            result.append(matched[0])
+            continue
+        row = {'cells': ['', '', '', ''], 'scores': [0.] * 4,
+               'bbox': (w * .19, center - h * .022, w * .95, center + h * .022), 'cy': center}
+        _cell_boxes(row, cols, w)
+        row['cells'][1] = _reread_cell(engine, panel_img, row, 1,
+            lambda value: split_stars(value)[1] in VALID_STARS or dic.item_stars(dic.fix_item_name(split_stars(value)[0])[0]) in VALID_STARS)
+        row['cells'][3] = _reread_cell(engine, panel_img, row, 3, normalize_time)
+        # 光标、分隔线或噪声不能变成一条抽卡记录。
+        if not row['cells'][1] or not normalize_time(row['cells'][3]):
+            return rows, False
+        result.append(row)
+    return result, True
+
 
 
 def split_stars(text: str) -> tuple[str, int]:
@@ -120,7 +187,11 @@ def parse_page(
     if position is None and hasattr(engine, "read_line"):
         # 大字号当前页与小字号总页数分别识别，避免斜线被读成 i 或直接漏掉。
         current = engine.read_line(panel_img[int(ph * .795):int(ph * .865), int(pw * .525):int(pw * .567)])
+        current_score = getattr(engine, 'last_line_score', 1.0)
         total = engine.read_line(panel_img[int(ph * .825):int(ph * .875), int(pw * .573):int(pw * .605)])
+        total_score = getattr(engine, 'last_line_score', 1.0)
+        scores = [value if isinstance(value, (int, float)) else 1.0 for value in (current_score, total_score)]
+        meta['page_confidence'] = min(scores)
         text = f"{current}/{total}".translate(FULL2HALF).replace(" ", "")
         position = page_position([((pw * .54, ph * .80, pw * .595, ph * .87), text, 1)], pw, ph)
     meta["ocr_seconds"] = time.perf_counter() - started
@@ -137,27 +208,77 @@ def parse_page(
         header_y = ph * 0.27
         meta["header_fallback"] = True
 
-    rows = group_rows(items, pw, cols, header_y)
+    body_items = [item for item in items if (item[0][1] + item[0][3]) / 2 < ph * .77]
+    rows = group_rows(body_items, pw, cols, header_y)
+    for row in rows:
+        _cell_boxes(row, cols, pw)
+    rows, visual_count = _recover_visual_rows(rows, panel_img, engine, dic, cols, header_y, position)
+    meta['row_count_verified'] = len(rows) == 5 or visual_count
     meta["row_count"] = len(rows)
     meta["col_centers"] = cols
 
     out: list[Record] = []
+    meta['field_retries'] = 0
     for idx, row in enumerate(rows, start=1):
         type_raw, name_raw, pool_raw, time_raw = row["cells"]
+        retries = 0
         name, stars = split_stars(name_raw)
-        color_stars = guess_stars_by_color(row_bg_color(panel_img, row['bbox']))
-        gold_conflict = color_stars == 5 and stars in (3, 4)
-        if stars == 0:
-            stars = color_stars
-        missing_stars = stars == 0
-        if stars == 0:
-            stars = 3   # 兜底，并在 suspect 里标出来
+
+        # 只有异常字段才进行单行重读；这是对同一张图再次识别，不会点击或翻页。
+        time_fixed = normalize_time(time_raw)
+        if not time_fixed:
+            alternate_time = _reread_cell(engine, panel_img, row, 3, normalize_time)
+            retries += 1
+            time_fixed = normalize_time(alternate_time)
+            if time_fixed:
+                time_raw = alternate_time
+        if not name or stars not in VALID_STARS:
+            alternate_name = _reread_cell(engine, panel_img, row, 1,
+                lambda value: split_stars(value)[1] in VALID_STARS or dic.item_stars(dic.fix_item_name(split_stars(value)[0])[0]) in VALID_STARS)
+            retries += 1
+            if alternate_name:
+                alternate_text, alternate_stars = split_stars(alternate_name)
+                if not name and alternate_text:
+                    name = alternate_text
+                if stars not in VALID_STARS:
+                    stars = alternate_stars
 
         name_fixed, name_suspect = dic.fix_item_name(name)
-        pool_fixed = dic.fix_pool_name(pool_raw)
-        time_fixed = normalize_time(time_raw)
+        catalog_stars = dic.item_stars(name_fixed)
+        color_stars = guess_stars_by_color(row_bg_color(panel_img, row['bbox']))
+        boundary_conflict = (stars in VALID_STARS and catalog_stars in VALID_STARS
+                             and (stars == 5) != (catalog_stars == 5))
+        if boundary_conflict and color_stars != 5:
+            # 五星边界有分歧时不能只凭目录覆盖文字；重新识别同一单元格作单行复核。
+            alternate = _reread_cell(engine, panel_img, row, 1)
+            retries += 1
+            alternate_name, alternate_stars = split_stars(alternate)
+            alternate_fixed, _ = dic.fix_item_name(alternate_name)
+            if alternate_fixed == name_fixed and alternate_stars == catalog_stars:
+                stars = alternate_stars
+                boundary_conflict = False
+        text_stars = stars
+        missing_stars = stars not in VALID_STARS
+        gold_conflict = boundary_conflict
+        rarity_unverified = False
 
-        # 分类优先用「卡池名称」反推（分类与池 1:1），比读左侧高亮稳
+        # 目录星级可纠正普通 OCR 错误；金色背景与目录/文字仍冲突时必须复核。
+        if color_stars == 5 and (text_stars in (3, 4) or catalog_stars in (3, 4)):
+            gold_conflict = catalog_stars != 5
+        if catalog_stars in (3, 4, 5) and not gold_conflict:
+            if stars not in (0, catalog_stars):
+                name_suspect = True
+            stars = catalog_stars
+        elif color_stars == 5:
+            stars = 5 if not gold_conflict else stars
+        if stars not in VALID_STARS:
+            # 无文字、无金色、无目录时不能证明它不是五星。保留待核验标记，拒绝确定顺序。
+            rarity_unverified = True
+            stars = 0
+
+        pool_fixed = dic.fix_pool_name(pool_raw)
+
+        # 分类优先用「卡池名称」反推（分类与池 1:1），比读左侧高亮稳。
         category = ""
         for pid, p in dic.pools.items():
             if p["name"] == pool_fixed:
@@ -165,7 +286,9 @@ def parse_page(
                 break
         category = category or dic.fix_category(hint_category)
 
-        suspect = name_suspect or not time_fixed or missing_stars or gold_conflict
+        suspect = name_suspect or not time_fixed or missing_stars or gold_conflict or rarity_unverified
+        scores = [score for score in row.get('scores', []) if score > 0]
+        meta['field_retries'] += retries
         out.append(Record(
             pool_category=category,
             time=time_fixed,
@@ -178,7 +301,19 @@ def parse_page(
             raw_name=name_raw.strip(),
             suspect=suspect,
             gold_conflict=gold_conflict,
+            rarity_unverified=rarity_unverified,
+            ocr_confidence=min(scores) if scores else 0.0,
+            ocr_retries=retries,
         ))
+
+    if position and position[0] < position[1] and len(out) != 5:
+        # 非末页的五个位置由游戏页码证明。无法映射漏检行时，保留五个未知槽位，
+        # 不把剩下四行前移，不猜漏掉的是普通记录还是五星。
+        meta['unplaced_rows'] = [row.to_dict() for row in out]
+        out = [Record(hint_category or (out[0].pool_category if out else ''), '', '未识别条目',
+                      stars=0, page=position[0], row=i, suspect=True, rarity_unverified=True)
+               for i in range(1, 6)]
+        meta['row_count_verified'] = True
 
     if debug_dir:
         debug_dir.mkdir(parents=True, exist_ok=True)

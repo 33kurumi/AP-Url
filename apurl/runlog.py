@@ -4,6 +4,7 @@ import json
 import platform
 import sys
 import zipfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -35,6 +36,26 @@ def trace_page(path, category, page, meta):
                  rows=[r.to_dict() for r in page.rows])
     with path.open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(event, ensure_ascii=False) + '\n')
+
+
+def save_rejected_page(data_dir, uid, category, page, meta, image):
+    """保存待核验原图和 OCR 证据；不是已确认训练标签，也不进入正式 records。"""
+    import cv2
+    root = Path(data_dir) / 'debug' / 'rejected'
+    root.mkdir(parents=True, exist_ok=True)
+    stem = f'{datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}'
+    path = root / f'{stem}.png'
+    ok, encoded = cv2.imencode('.png', image)
+    if not ok:
+        raise OSError('无法编码拒收截图')
+    path.write_bytes(encoded.tobytes())
+    evidence = dict(uid=uid, category=category, position=meta.get('page_position'),
+                    reason=meta.get('rejected_reason'), verified=False,
+                    row_count_verified=meta.get('row_count_verified', False),
+                    unplaced_rows=meta.get('unplaced_rows', []),
+                    rows=[row.to_dict() for row in page.rows])
+    path.with_suffix('.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
+    return path
 
 
 def export_logs(data_dir, destination, config=None):

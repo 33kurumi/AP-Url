@@ -101,7 +101,9 @@ def cmd_parse(args):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result["doc"], ensure_ascii=False, indent=1), encoding="utf-8")
     else:
-        store.save(result["doc"], args.uid)
+        state = store.load_state(args.uid)
+        state.update(uid=args.uid, last_import_at=result['doc']['exported_at'], last_import_source='offline_ocr')
+        store.save_pair(result['doc'], state, args.uid)
 
     print(f"\n新增 {result['new']} 条 → {out}")
     for pool, d in result["detail"].items():
@@ -110,96 +112,52 @@ def cmd_parse(args):
 
 
 def cmd_capture(args):
-    """在游戏里自动翻页采集。"""
-    from .dicts import Dictionary
+    """在游戏里自动翻页采集；与 GUI 共用 Session 的 UID、校验、合并和落盘流程。"""
     from .models import POOL_CATEGORIES
-    from .ocr import OcrEngine
+    from .session import Session, UidRequiredError
     from .store import Store
-    from .walker import Walker
 
     cfg = load_config(args.config)
     if getattr(args, 'full_rescan', False):
         cfg['full_rescan'] = True
-    cfg.setdefault("debug_dir", args.debug or "")
+    cfg.setdefault('debug_dir', args.debug or '')
+    cfg['backend'] = args.backend
+    cfg['dry_run'] = bool(args.dry_run)
     if args.pages:
-        cfg["max_pages"] = args.pages
+        cfg['max_pages'] = args.pages
     if args.delay:
-        cfg["page_delay"] = args.delay
+        cfg['page_delay'] = args.delay
     if args.window:
-        cfg["window_title"] = args.window
+        cfg['window_title'] = args.window
+    if args.uid:
+        cfg['manual_uid'] = args.uid
 
-    dic = Dictionary()
-    engine = OcrEngine(args.backend)
-    store = Store(Path(args.data))
-
-    pools = list(POOL_CATEGORIES) if args.pool in (None, ["all"]) else args.pool
-    walker = Walker(dic, engine, cfg)
-    if not args.uid:
-        uid = walker.detect_uid()
-        if uid:
-            args.uid = uid
-            print(f"检测到 UID {uid}")
-
-    doc = store.load(args.uid)
-    state = store.load_state(args.uid)
-    old_fps: dict[str, list[str]] = {}
-    for r in doc.get("records", []):
-        old_fps.setdefault(r.get("pool_category", ""), []).append(Store._fp(r))
-    if cfg.get('full_rescan'):
-        old_fps = {}
-
-    rows_by_pool, full, reasons = walker.scan_all(old_fps, pools=pools, dry_run=args.dry_run)
-
-    for cat in pools:
-        print(f"  {cat}: {len(rows_by_pool.get(cat, []))} 条, 停止原因={reasons.get(cat)}"
-              f"{' (完整扫完)' if cat in full else ''}")
-
-    if args.dry_run:
-        print("dry-run：不写文件")
-        return 0
-
-    safe_rows = {}
-    for cat, rows in rows_by_pool.items():
-        previous = [r for r in doc.get('records', []) if r.get('pool_category') == cat]
-        if previous and any(not r.get('draw_index') for r in previous) and not cfg.get('full_rescan'):
-            print(f'  {cat}: 旧档案顺序待核验，不按当前180天窗口自动覆盖；核验后使用 --full-rescan')
-        elif cat in full or reasons.get(cat) in {'overlap', 'user_stop'}:
-            safe_rows[cat] = rows
-        else:
-            print(f'  {cat}: 扫描未完成，本次结果不合并旧档案（详见停止原因）')
-    result = store.apply(doc, safe_rows, uid=args.uid, full_scan_pools=full)
-    store.save(result["doc"], args.uid)
-
-    from datetime import datetime
-    now = datetime.now().astimezone().isoformat(timespec="seconds")
-    state["last_import_at"] = now
-    state["uid"] = args.uid or state.get("uid", "")
-    for cat in pools:
-        rows = rows_by_pool.get(cat, [])
-        ps = state.setdefault("pools", {}).setdefault(cat, {})
-        ps["last_record_time"] = rows[0].time if rows else ps.get("last_record_time", "")
-        ps["count"] = sum(1 for r in result["doc"]["records"] if r.get("pool_category") == cat)
-        ps["full_scan"] = cat in full
-    store.save_state(state, args.uid)
-
-    print(f"\n新增 {result['new']} 条，已写入 {store.records_path(args.uid)}")
-    return 0
-
-
-def cmd_report(args):
-    """JSON → 分析页 HTML。"""
-    from .report import render
-
-    src = Path(args.inp)
-    if not src.exists():
-        print(f"找不到 {src}", file=sys.stderr)
+    pools = list(POOL_CATEGORIES) if args.pool in (None, ['all']) else args.pool
+    session = Session(Path(args.data), cfg, log=print)
+    try:
+        session.prepare()
+        session.collect_auto(pools)
+        for category in pools:
+            print(f"  {category}: 停止原因={session.scan_reasons.get(category)}"
+                  f"{' (完整扫完)' if category in session.full_scan_pools else ''}")
+        if args.dry_run:
+            print('dry-run：不写文件')
+            return 0
+        result = session.finalize()
+    except UidRequiredError as exc:
+        print(f'{exc} 命令行请重试或传入 --uid <数字UID>。', file=sys.stderr)
         return 2
-    doc = json.loads(src.read_text(encoding="utf-8"))
-    html = render(doc, src.parent)
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(html, encoding="utf-8")
-    print(f"已生成 {out}")
+    except ValueError as exc:
+        print(f'采集参数或档案校验失败：{exc}', file=sys.stderr)
+        return 2
+    finally:
+        from .screen import close_capture
+        close_capture()
+
+    print(f"\n新增 {result['new']} 条，已写入 {Store(Path(args.data)).records_path(session.uid)}")
+    if result.get('scan_preview'):
+        from .data_layout import account_dir
+        print(f"本次识别结果：{account_dir(Path(args.data), session.uid) / 'scans' / 'latest.json'}；部分区间待确认，旧历史保留。")
     return 0
 
 
@@ -263,11 +221,6 @@ def main(argv=None):
     p2.add_argument('--full-rescan', action='store_true', help='主动完整校准旧档案；不因窗口数量差异自动触发')
     common(p2)
     p2.set_defaults(func=cmd_capture)
-
-    p3 = sub.add_parser("report", help="生成分析页")
-    p3.add_argument("--in", dest="inp", default=str(DATA_DIR / "records.json"))
-    p3.add_argument("--out", default=str(DATA_DIR / "report.html"))
-    p3.set_defaults(func=cmd_report)
 
     p4 = sub.add_parser("state", help="查看导入状态")
     common(p4)
